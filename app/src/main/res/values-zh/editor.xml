@@ -37,4 +37,12 @@
     <string name="err_archive_edit">服务器无法更新这个压缩包。</string>
     <string name="cd_send">发送文件</string>
     <string name="cd_receive">接收文件</string>
+    <string name="extract_password_title">需要密码</string>
+    <string name="extract_password_message">这个压缩包已加密。输入密码后用 7-Zip 解压。</string>
+    <string name="extract_password_label">密码</string>
+    <string name="extract_password_action">解压</string>
+    <string name="seven_zip_title">需要安装 7-Zip</string>
+    <string name="seven_zip_message">这个压缩包需要服务器上的 7-Zip。请先安装，然后再解压。</string>
+    <string name="seven_zip_run">在终端中运行</string>
+    <string name="err_archive_password">压缩包密码不正确。</string>
 </resources>

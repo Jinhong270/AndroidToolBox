@@ -2,6 +2,7 @@ package com.jh270.toolbox.ui
 
 import android.graphics.BitmapFactory
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -105,6 +106,7 @@ fun FileEditorScreen(
     }
     Dialog(onDismissRequest = requestClose,
         properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnClickOutside = false, decorFitsSystemWindows = false)) {
+        BackHandler(enabled = !isSaving, onBack = requestClose)
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             ToolBoxScaffold(
                 title = (filePreview?.name ?: stringResource(if (isLoading) R.string.opening_file else R.string.file_fallback)) + if (dirty) " *" else "",
@@ -161,7 +163,15 @@ fun FileEditorScreen(
                     }
                     val imageBytes = filePreview?.imageData
                     when {
-                        isLoading -> Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+                        isLoading -> Column(
+                            Modifier.weight(1f).fillMaxWidth(),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                        ) {
+                            CircularProgressIndicator()
+                            Spacer(Modifier.height(16.dp))
+                            TextButton(onClick = requestClose) { Text(stringResource(R.string.action_cancel)) }
+                        }
                         imageBytes != null -> {
                             val bitmap = remember(imageBytes) { BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size) }
                             if (bitmap != null) {

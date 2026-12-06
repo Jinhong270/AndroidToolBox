@@ -24,6 +24,8 @@ import com.jh270.toolbox.data.RemotePlatform
 import com.jh270.toolbox.data.SshConfig
 import com.jh270.toolbox.data.SshProfile
 import com.jh270.toolbox.data.TransferCheck
+import com.jh270.toolbox.ssh.ArchivePasswordRequired
+import com.jh270.toolbox.ssh.SevenZipRequired
 import com.jh270.toolbox.ssh.SshRepository
 import com.jh270.toolbox.ssh.TerminalEmulator
 import com.jh270.toolbox.ssh.TerminalKeepAliveService
@@ -96,6 +98,11 @@ data class SshUiState(
     val actionErrorMessage: String? = null,
     val transferReport: List<TransferCheck> = emptyList(),
     val transferError: String? = null,
+    val extractTarget: RemoteFile? = null,
+    val showExtractPassword: Boolean = false,
+    val extractPasswordError: String? = null,
+    val showSevenZipPrompt: Boolean = false,
+    val sevenZipCommand: String? = null,
     val searchQuery: String = "",
     val clearClipboardAfterKeyLogin: Boolean = true,
     val hideSystemFiles: Boolean = true,
@@ -128,6 +135,10 @@ class SshViewModel(app: Application) : AndroidViewModel(app) {
     private var terminalRows: Int = 24
     private var backgroundJob: Job? = null
     private var shellStartJob: Job? = null
+    private var previewJob: Job? = null
+    private var previewToken: Int = 0
+    private var archiveJob: Job? = null
+    private var archiveToken: Int = 0
 
     init {
         val app = getApplication<Application>()
@@ -225,6 +236,7 @@ class SshViewModel(app: Application) : AndroidViewModel(app) {
         sessionEpoch++
         directoryJob?.cancel()
         backgroundJob?.cancel()
+        cancelOpenWork()
         stopKeepAlive()
         requestedDirectory = "/"
         viewModelScope.launch {
@@ -247,7 +259,14 @@ class SshViewModel(app: Application) : AndroidViewModel(app) {
                     archiveFile = null,
                     archiveSubPath = "",
                     archiveEntries = emptyList(),
-                    searchQuery = ""
+                    searchQuery = "",
+                    isPreviewLoading = false,
+                    previewError = null,
+                    extractTarget = null,
+                    showExtractPassword = false,
+                    extractPasswordError = null,
+                    showSevenZipPrompt = false,
+                    sevenZipCommand = null,
                 )
             }
         }
@@ -335,6 +354,8 @@ class SshViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         val epoch = ++sessionEpoch
+        directoryJob?.cancel()
+        cancelOpenWork()
         viewModelScope.launch {
             _uiState.update { it.copy(isConnecting = true, connectionError = null, searchQuery = "") }
             val result = try {
@@ -360,7 +381,15 @@ class SshViewModel(app: Application) : AndroidViewModel(app) {
                         archiveFile = null,
                         archiveSubPath = "",
                         archiveEntries = emptyList(),
-                        searchQuery = ""
+                        searchQuery = "",
+                        isPreviewLoading = false,
+                        previewError = null,
+                        selectedFilePreview = null,
+                        extractTarget = null,
+                        showExtractPassword = false,
+                        extractPasswordError = null,
+                        showSevenZipPrompt = false,
+                        sevenZipCommand = null,
                     )
                 }
                 loadDirectory(pwd)
@@ -380,6 +409,7 @@ class SshViewModel(app: Application) : AndroidViewModel(app) {
         sessionEpoch++
         directoryJob?.cancel()
         backgroundJob?.cancel()
+        cancelOpenWork()
         stopKeepAlive()
         terminalEmulator = null
         requestedDirectory = "/"
@@ -402,7 +432,14 @@ class SshViewModel(app: Application) : AndroidViewModel(app) {
                     archiveFile = null,
                     archiveSubPath = "",
                     archiveEntries = emptyList(),
-                    searchQuery = ""
+                    searchQuery = "",
+                    isPreviewLoading = false,
+                    previewError = null,
+                    extractTarget = null,
+                    showExtractPassword = false,
+                    extractPasswordError = null,
+                    showSevenZipPrompt = false,
+                    sevenZipCommand = null,
                 )
             }
         }
@@ -412,6 +449,13 @@ class SshViewModel(app: Application) : AndroidViewModel(app) {
         val normalized = RemotePath.normalize(path)
         val epoch = sessionEpoch
         requestedDirectory = normalized
+        if (_uiState.value.isInArchiveMode || _uiState.value.isLoadingArchiveEntries) {
+            archiveJob?.cancel()
+            archiveToken++
+            previewJob?.cancel()
+            previewToken++
+            repository.cancelPreviewWork()
+        }
         _uiState.update {
             it.copy(
                 isLoadingFiles = true,
@@ -673,21 +717,23 @@ class SshViewModel(app: Application) : AndroidViewModel(app) {
             enterArchiveMode(file)
             return
         }
-
-        viewModelScope.launch {
-            _uiState.update { it.copy(isPreviewLoading = true, previewError = null, selectedFilePreview = null) }
+        startPreview { token ->
             val result = repository.previewFile(file)
+            if (!previewAlive(token)) return@startPreview
             result.onSuccess { preview ->
-                _uiState.update {
-                    it.copy(
+                _uiState.update { state ->
+                    if (!previewAlive(token)) state
+                    else state.copy(
                         isPreviewLoading = false,
                         selectedFilePreview = preview,
                         previewError = preview.errorMessage
                     )
                 }
             }.onFailure { error ->
-                failRemote(error, text(R.string.err_preview)) {
-                    it.copy(
+                if (error is CancellationException || !previewAlive(token)) return@onFailure
+                failRemote(error, text(R.string.err_preview)) { state ->
+                    if (!previewAlive(token)) state
+                    else state.copy(
                         isPreviewLoading = false,
                         previewError = error.message ?: text(R.string.err_preview)
                     )
@@ -697,6 +743,11 @@ class SshViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun enterArchiveMode(file: RemoteFile) {
+        previewJob?.cancel()
+        previewToken++
+        archiveJob?.cancel()
+        repository.cancelPreviewWork()
+        val token = ++archiveToken
         _uiState.update {
             it.copy(
                 isInArchiveMode = true,
@@ -704,31 +755,44 @@ class SshViewModel(app: Application) : AndroidViewModel(app) {
                 archiveSubPath = "",
                 isLoadingArchiveEntries = true,
                 archiveError = null,
-                archiveEntries = emptyList()
+                archiveEntries = emptyList(),
+                isPreviewLoading = false,
+                selectedFilePreview = null,
+                previewError = null,
+                saveSuccessMessage = null,
+                saveErrorMessage = null,
             )
         }
-
-        viewModelScope.launch {
-            val result = repository.listArchiveEntries(file)
-            result.onSuccess { entries ->
-                _uiState.update {
-                    it.copy(
-                        isLoadingArchiveEntries = false,
-                        archiveEntries = entries
-                    )
+        archiveJob = viewModelScope.launch {
+            try {
+                val result = repository.listArchiveEntries(file)
+                if (token != archiveToken) return@launch
+                result.onSuccess { entries ->
+                    _uiState.update { state ->
+                        if (token != archiveToken || !state.isInArchiveMode || state.archiveFile?.path != file.path) state
+                        else state.copy(isLoadingArchiveEntries = false, archiveEntries = entries)
+                    }
+                }.onFailure { error ->
+                    if (error is CancellationException || token != archiveToken) return@onFailure
+                    failRemote(error, text(R.string.err_archive_parse)) { state ->
+                        if (token != archiveToken) state
+                        else state.copy(
+                            isLoadingArchiveEntries = false,
+                            archiveError = error.message ?: text(R.string.err_archive_parse)
+                        )
+                    }
                 }
-            }.onFailure { error ->
-                failRemote(error, text(R.string.err_archive_parse)) {
-                    it.copy(
-                        isLoadingArchiveEntries = false,
-                        archiveError = error.message ?: text(R.string.err_archive_parse)
-                    )
-                }
+            } catch (_: CancellationException) {
             }
         }
     }
 
     fun exitArchiveMode() {
+        archiveJob?.cancel()
+        archiveToken++
+        previewJob?.cancel()
+        previewToken++
+        repository.cancelPreviewWork()
         _uiState.update {
             it.copy(
                 isInArchiveMode = false,
@@ -736,27 +800,35 @@ class SshViewModel(app: Application) : AndroidViewModel(app) {
                 archiveSubPath = "",
                 archiveEntries = emptyList(),
                 archiveError = null,
-                isLoadingArchiveEntries = false
+                isLoadingArchiveEntries = false,
+                selectedFilePreview = null,
+                previewError = null,
+                isPreviewLoading = false,
+                saveSuccessMessage = null,
+                saveErrorMessage = null,
             )
         }
     }
 
     fun previewArchiveEntry(entryPath: String, openAs: FileType? = null) {
         val targetArchive = uiState.value.archiveFile ?: return
-        viewModelScope.launch {
-            _uiState.update { it.copy(isPreviewLoading = true, previewError = null, selectedFilePreview = null) }
+        startPreview { token ->
             val result = repository.previewArchiveEntry(targetArchive, entryPath, openAs)
+            if (!previewAlive(token)) return@startPreview
             result.onSuccess { preview ->
-                _uiState.update {
-                    it.copy(
+                _uiState.update { state ->
+                    if (!previewAlive(token)) state
+                    else state.copy(
                         isPreviewLoading = false,
                         selectedFilePreview = preview,
                         previewError = preview.errorMessage
                     )
                 }
             }.onFailure { error ->
-                failRemote(error, text(R.string.err_archive_preview)) {
-                    it.copy(
+                if (error is CancellationException || !previewAlive(token)) return@onFailure
+                failRemote(error, text(R.string.err_archive_preview)) { state ->
+                    if (!previewAlive(token)) state
+                    else state.copy(
                         isPreviewLoading = false,
                         previewError = error.message ?: text(R.string.err_archive_preview)
                     )
@@ -1300,15 +1372,96 @@ class SshViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun executeDecompress() {
-        val target = uiState.value.actionTargetFile ?: return
-        startBackgroundTask(text(R.string.msg_extracting, target.name), text(R.string.msg_extracted)) {
-            repository.decompressFile(target)
+    fun executeDecompress(password: String? = null) {
+        val target = _uiState.value.actionTargetFile ?: _uiState.value.extractTarget ?: return
+        backgroundJob?.cancel()
+        repository.cancelInflightExec()
+        _uiState.update {
+            it.copy(
+                backgroundTask = text(R.string.msg_extracting, target.name),
+                showCompressDialog = false,
+                showActionMenu = false,
+                actionErrorMessage = null,
+                actionTargetFile = null,
+                extractTarget = target,
+                showExtractPassword = false,
+                showSevenZipPrompt = false,
+                sevenZipCommand = null,
+            )
         }
+        backgroundJob = viewModelScope.launch {
+            try {
+                val result = repository.decompressFile(target, password)
+                if (!isActive) return@launch
+                result.onSuccess {
+                    _uiState.update {
+                        it.copy(
+                            backgroundTask = null,
+                            extractTarget = null,
+                            showExtractPassword = false,
+                            extractPasswordError = null,
+                            actionSuccessMessage = noted(text(R.string.msg_extracted)),
+                        )
+                    }
+                    refreshDirectory()
+                }.onFailure { error ->
+                    if (error is CancellationException || !isActive) return@onFailure
+                    when (error) {
+                        is ArchivePasswordRequired -> _uiState.update {
+                            it.copy(
+                                backgroundTask = null,
+                                extractTarget = target,
+                                showExtractPassword = true,
+                                extractPasswordError = if (password != null) error.message ?: text(R.string.err_archive_password) else null,
+                            )
+                        }
+                        is SevenZipRequired -> _uiState.update {
+                            it.copy(
+                                backgroundTask = null,
+                                extractTarget = null,
+                                showSevenZipPrompt = true,
+                                sevenZipCommand = error.command,
+                                extractPasswordError = null,
+                            )
+                        }
+                        else -> failRemote(error, text(R.string.msg_extracting, target.name)) {
+                            it.copy(
+                                backgroundTask = null,
+                                actionErrorMessage = error.message ?: text(R.string.msg_extracting, target.name),
+                            )
+                        }
+                    }
+                }
+            } catch (_: CancellationException) {
+                _uiState.update { it.copy(backgroundTask = null) }
+            }
+        }
+    }
+
+    fun confirmExtractPassword(password: String) {
+        executeDecompress(password)
+    }
+
+    fun dismissExtractPassword() {
+        _uiState.update {
+            it.copy(showExtractPassword = false, extractPasswordError = null, extractTarget = null)
+        }
+    }
+
+    fun dismissSevenZipPrompt() {
+        _uiState.update { it.copy(showSevenZipPrompt = false, sevenZipCommand = null) }
+    }
+
+    fun runSevenZipInstall() {
+        val command = _uiState.value.sevenZipCommand ?: return
+        repository.forgetSevenZip()
+        _uiState.update { it.copy(showSevenZipPrompt = false, sevenZipCommand = null) }
+        openTerminal(initialCommand = command)
     }
 
     fun cancelBackgroundTask() {
         backgroundJob?.cancel()
+        repository.cancelInflightExec()
         _uiState.update { it.copy(backgroundTask = null, showCompressDialog = false, showActionMenu = false) }
     }
 
@@ -1356,6 +1509,9 @@ class SshViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun closePreview() {
+        previewJob?.cancel()
+        previewToken++
+        repository.cancelPreviewWork()
         _uiState.update {
             it.copy(
                 selectedFilePreview = null,
@@ -1366,6 +1522,29 @@ class SshViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
     }
+
+    private fun cancelOpenWork() {
+        previewJob?.cancel()
+        previewToken++
+        archiveJob?.cancel()
+        archiveToken++
+        repository.cancelPreviewWork()
+    }
+
+    private fun startPreview(block: suspend (Int) -> Unit) {
+        previewJob?.cancel()
+        repository.cancelPreviewWork()
+        val token = ++previewToken
+        _uiState.update { it.copy(isPreviewLoading = true, previewError = null, selectedFilePreview = null) }
+        previewJob = viewModelScope.launch {
+            try {
+                block(token)
+            } catch (_: CancellationException) {
+            }
+        }
+    }
+
+    private fun previewAlive(token: Int): Boolean = token == previewToken
 
     fun updateSearchQuery(query: String) {
         _uiState.update { it.copy(searchQuery = query) }
@@ -1387,6 +1566,7 @@ class SshViewModel(app: Application) : AndroidViewModel(app) {
         sessionEpoch++
         directoryJob?.cancel()
         backgroundJob?.cancel()
+        cancelOpenWork()
         stopKeepAlive()
         requestedDirectory = "/"
         terminalEmulator = null
@@ -1419,6 +1599,11 @@ class SshViewModel(app: Application) : AndroidViewModel(app) {
                 backgroundTask = null,
                 transferReport = emptyList(),
                 transferError = null,
+                extractTarget = null,
+                showExtractPassword = false,
+                extractPasswordError = null,
+                showSevenZipPrompt = false,
+                sevenZipCommand = null,
                 showActionMenu = false,
                 showRenameDialog = false,
                 showDeleteConfirmDialog = false,

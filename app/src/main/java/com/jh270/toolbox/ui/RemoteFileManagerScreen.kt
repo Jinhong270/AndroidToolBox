@@ -26,6 +26,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.automirrored.filled.NoteAdd
@@ -75,6 +76,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.jh270.toolbox.R
@@ -105,7 +108,11 @@ fun RemoteFileManagerScreen(
         if (uri != null && file != null) viewModel.receiveRemoteFile(file, uri)
     }
 
-    BackHandler(enabled = uiState.isInArchiveMode || !RemotePath.isRoot(uiState.currentPath)) {
+    val previewOpen = uiState.selectedFilePreview != null || uiState.isPreviewLoading || uiState.previewError != null
+    BackHandler(
+        enabled = !previewOpen && !uiState.showExtractPassword && !uiState.showSevenZipPrompt &&
+            (uiState.isInArchiveMode || !RemotePath.isRoot(uiState.currentPath))
+    ) {
         viewModel.navigateUp()
     }
 
@@ -551,6 +558,22 @@ fun RemoteFileManagerScreen(
             onDismiss = { viewModel.closeDeleteConfirmDialog() }
         )
     }
+
+    if (uiState.showExtractPassword) {
+        ExtractPasswordDialog(
+            error = uiState.extractPasswordError,
+            onConfirm = { viewModel.confirmExtractPassword(it) },
+            onDismiss = { viewModel.dismissExtractPassword() },
+        )
+    }
+
+    if (uiState.showSevenZipPrompt && uiState.sevenZipCommand != null) {
+        SevenZipPromptDialog(
+            command = uiState.sevenZipCommand,
+            onRun = { viewModel.runSevenZipInstall() },
+            onDismiss = { viewModel.dismissSevenZipPrompt() },
+        )
+    }
 }
 
 @Composable
@@ -595,6 +618,69 @@ private fun TransferReportDialog(
         },
         confirmButton = {
             TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_close)) }
+        },
+    )
+}
+
+@Composable
+private fun ExtractPasswordDialog(
+    error: String?,
+    onConfirm: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var password by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.extract_password_title), fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(stringResource(R.string.extract_password_message))
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = { Text(stringResource(R.string.extract_password_label)) },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { onConfirm(password) }),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (error != null) {
+                    Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(password) }) { Text(stringResource(R.string.extract_password_action)) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) }
+        },
+    )
+}
+
+@Composable
+private fun SevenZipPromptDialog(
+    command: String,
+    onRun: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.seven_zip_title), fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(stringResource(R.string.seven_zip_message))
+                SelectionContainer {
+                    Text(command, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onRun) { Text(stringResource(R.string.seven_zip_run)) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) }
         },
     )
 }

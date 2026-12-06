@@ -37,4 +37,12 @@
     <string name="err_archive_edit">The server could not update this archive.</string>
     <string name="cd_send">Send files</string>
     <string name="cd_receive">Receive file</string>
+    <string name="extract_password_title">Password required</string>
+    <string name="extract_password_message">This archive is encrypted. Enter the password to extract it with 7-Zip.</string>
+    <string name="extract_password_label">Password</string>
+    <string name="extract_password_action">Extract</string>
+    <string name="seven_zip_title">7-Zip is required</string>
+    <string name="seven_zip_message">This archive needs 7-Zip on the server. Install it, then extract again.</string>
+    <string name="seven_zip_run">Run in terminal</string>
+    <string name="err_archive_password">The archive password was not accepted.</string>
 </resources>
