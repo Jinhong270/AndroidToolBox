@@ -98,8 +98,7 @@ data class SshUiState(
 ) {
     val displayPath: String
         get() = if (isInArchiveMode) {
-            val archiveName = archiveFile?.name ?: ""
-            if (archiveSubPath.isEmpty()) archiveName else "$archiveName/$archiveSubPath"
+            if (archiveSubPath.isEmpty()) "/" else archiveSubPath
         } else {
             RemotePath.toDisplayPath(currentPath, remotePlatform)
         }

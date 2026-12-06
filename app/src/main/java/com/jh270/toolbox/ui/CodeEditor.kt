@@ -107,6 +107,7 @@ private class EditorHost(context: android.content.Context) : LinearLayout(contex
     val gutter = LineGutter(context)
     var language = SourceLanguage.PLAIN
     var palette = HighlightPalette(0, 0, 0, 0, 0, 0, 0)
+    var readOnlyBound: Boolean? = null
     private val visibleHighlight = Runnable { highlightVisible() }
 
     init {
@@ -273,30 +274,33 @@ internal fun CodeEditor(
             host.gutter.idle = idleLine
             host.setBackgroundColor(background)
             val edit = host.editor
-            edit.setTextColor(textColor)
-            val px = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, fontSize.toFloat(), edit.resources.displayMetrics)
-            if (edit.textSize != px) edit.setTextSize(TypedValue.COMPLEX_UNIT_PX, px)
-            edit.setHorizontallyScrolling(!wrap)
-            edit.keyListener = if (readOnly) null else TextKeyListener.getInstance()
-            edit.setTextIsSelectable(true)
-            val shown = edit.text?.toString().orEmpty()
-            if (shown != value.text) {
-                edit.suppress = true
-                edit.setText(value.text)
-                val start = value.selection.start.coerceIn(0, value.text.length)
-                val end = value.selection.end.coerceIn(0, value.text.length)
-                edit.setSelection(start, end)
-                edit.suppress = false
-                host.syncGutter()
-            } else if (shown.isNotEmpty() || value.selection != TextRange.Zero) {
-                val start = value.selection.start.coerceIn(0, shown.length)
-                val end = value.selection.end.coerceIn(0, shown.length)
-                if (edit.selectionStart != start || edit.selectionEnd != end) {
-                    edit.suppress = true
-                    edit.setSelection(start, end)
-                    edit.suppress = false
-                    host.gutter.invalidate()
+            edit.suppress = true
+            try {
+                edit.setTextColor(textColor)
+                val px = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, fontSize.toFloat(), edit.resources.displayMetrics)
+                if (edit.textSize != px) edit.setTextSize(TypedValue.COMPLEX_UNIT_PX, px)
+                edit.setHorizontallyScrolling(!wrap)
+                if (host.readOnlyBound != readOnly) {
+                    host.readOnlyBound = readOnly
+                    edit.keyListener = if (readOnly) null else TextKeyListener.getInstance()
                 }
+                val shown = edit.text?.toString().orEmpty()
+                if (shown != value.text) {
+                    edit.setText(value.text)
+                    val start = value.selection.start.coerceIn(0, value.text.length)
+                    val end = value.selection.end.coerceIn(0, value.text.length)
+                    edit.setSelection(start, end)
+                    host.syncGutter()
+                } else if (shown.isNotEmpty() || value.selection != TextRange.Zero) {
+                    val start = value.selection.start.coerceIn(0, shown.length)
+                    val end = value.selection.end.coerceIn(0, shown.length)
+                    if (edit.selectionStart != start || edit.selectionEnd != end) {
+                        edit.setSelection(start, end)
+                        host.gutter.invalidate()
+                    }
+                }
+            } finally {
+                edit.suppress = false
             }
         },
     )

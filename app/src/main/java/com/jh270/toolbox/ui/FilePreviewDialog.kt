@@ -28,7 +28,6 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.TextFieldValue
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -133,7 +132,7 @@ fun FileEditorScreen(
                 Column(Modifier.fillMaxSize().padding(padding).imePadding()) {
                     if (filePreview != null) {
                         Text(filePreview.path, Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), style = MaterialTheme.typography.labelSmall,
-                            fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         if (filePreview.resumeAt > 0L && allowSave) Text(stringResource(R.string.preview_partial), Modifier.padding(horizontal = 12.dp), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                         else if (filePreview.truncated) Text(stringResource(R.string.preview_partial_view), Modifier.padding(horizontal = 12.dp), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                         else if (filePreview.editable && !allowSave) Text(stringResource(R.string.archive_view_only), Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.bodySmall)
