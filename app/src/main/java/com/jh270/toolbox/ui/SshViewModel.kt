@@ -625,11 +625,22 @@ class SshViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
 
-        if (file.isDirectory) {
+        if (file.name == ".." || file.isDirectory) {
             if (file.name == "..") navigateUp() else loadDirectory(file.path)
             return
         }
 
+        if (file.permissions.startsWith('l')) {
+            viewModelScope.launch {
+                val directory = repository.directoryTarget(file.path).getOrNull() == true
+                if (directory) loadDirectory(file.path) else openListedFile(file)
+            }
+            return
+        }
+        openListedFile(file)
+    }
+
+    private fun openListedFile(file: RemoteFile) {
         if (file.fileType == FileType.ARCHIVE) {
             enterArchiveMode(file)
             return
@@ -810,11 +821,18 @@ class SshViewModel(app: Application) : AndroidViewModel(app) {
     fun saveFileContent(path: String, newContent: String) {
         viewModelScope.launch {
             _uiState.update { it.copy(isSavingFile = true, saveSuccessMessage = null, saveErrorMessage = null) }
-            val charsetName = _uiState.value.selectedFilePreview?.charsetName ?: "UTF-8"
-            val result = repository.saveFileContent(path, newContent, charsetName)
-            result.onSuccess {
+            val preview = _uiState.value.selectedFilePreview
+            val charsetName = preview?.charsetName ?: "UTF-8"
+            val resumeAt = preview?.resumeAt ?: 0L
+            val preserveTail = resumeAt > 0L || preview?.truncated == true
+            val result = repository.saveFileContent(path, newContent, charsetName, resumeAt, preserveTail)
+            result.onSuccess { nextResume ->
                 _uiState.update {
-                    val updatedPreview = it.selectedFilePreview?.copy(content = newContent)
+                    val updatedPreview = it.selectedFilePreview?.copy(
+                        content = newContent,
+                        resumeAt = if (preserveTail) nextResume else 0L,
+                        truncated = preserveTail,
+                    )
                     it.copy(
                         isSavingFile = false,
                         selectedFilePreview = updatedPreview,

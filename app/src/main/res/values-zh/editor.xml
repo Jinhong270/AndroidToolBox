@@ -16,4 +16,9 @@
     <string name="editor_next">下一个</string>
     <string name="editor_replace">替换</string>
     <string name="editor_replace_all">全部替换</string>
+    <string name="preview_partial">只显示开头，保存时会保留后面的内容。</string>
+    <string name="preview_partial_view">只显示开头。</string>
+    <string name="err_binary_preview">这不是文本文件。</string>
+    <string name="err_image_preview">无法预览这张图片。</string>
+    <string name="err_preview_too_large">文件太大，无法预览。</string>
 </resources>

@@ -83,6 +83,7 @@ data class FilePreview(
     val charsetName: String = "UTF-8",
     val editable: Boolean = false,
     val truncated: Boolean = false,
+    val resumeAt: Long = 0L,
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -105,6 +106,7 @@ data class FilePreview(
         if (charsetName != other.charsetName) return false
         if (editable != other.editable) return false
         if (truncated != other.truncated) return false
+        if (resumeAt != other.resumeAt) return false
 
         return true
     }
@@ -122,6 +124,7 @@ data class FilePreview(
         result = (31 * result) + charsetName.hashCode()
         result = (31 * result) + editable.hashCode()
         result = (31 * result) + truncated.hashCode()
+        result = (31 * result) + resumeAt.hashCode()
         return result
     }
 }

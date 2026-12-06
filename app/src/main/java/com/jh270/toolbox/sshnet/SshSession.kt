@@ -146,7 +146,7 @@ class SshSession {
         writer.writeString("session")
         writer.writeInt(runtime.localId)
         writer.writeInt(runtime.localWindow.toInt())
-        writer.writeInt(32 * 1024)
+        writer.writeInt(SSH_CHANNEL_PACKET)
         synchronized(kexLock) { writePacket(writer.toByteArray()) }
         val opened = runtime.opened.poll(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
         if (opened != true) {
@@ -173,7 +173,7 @@ class SshSession {
         var sent = 0
         while (sent < length) {
             if (!isConnected || runtime.closed) throw IOException("channel is not opened")
-            val take = runtime.takeWindow(minOf(32 * 1024, length - sent))
+            val take = runtime.takeWindow(minOf(SSH_CHANNEL_PACKET, length - sent))
             if (take <= 0) continue
             val writer = SshWriter()
             writer.writeByte(94)
@@ -661,7 +661,7 @@ class SshSession {
         val block = inboundBlock
         val first = decrypt(readRaw(block))
         val length = ((first[0].toInt() and 0xff) shl 24) or ((first[1].toInt() and 0xff) shl 16) or ((first[2].toInt() and 0xff) shl 8) or (first[3].toInt() and 0xff)
-        if (length < 1 || length > 512 * 1024) throw IOException("session is down")
+        if (length < 1 || length > SSH_PACKET_LIMIT) throw IOException("session is down")
         val total = 4 + length
         if (total % block != 0) throw IOException("session is down")
         val rest = if (total > block) decrypt(readRaw(total - block)) else ByteArray(0)
@@ -733,12 +733,18 @@ class SshSession {
     }
 }
 
+internal const val SSH_CHANNEL_PACKET = 256 * 1024
+internal const val SSH_LOCAL_WINDOW = 8L * 1024 * 1024
+private const val SSH_PACKET_LIMIT = 8 * 1024 * 1024
+private const val SFTP_PACKET_LIMIT = 16 * 1024 * 1024
+private const val SFTP_IO_CHUNK = 128 * 1024
+
 internal class ChannelRuntime(val localId: Int) {
     val lock = Object()
     var remoteId: Int = -1
     var remoteWindow: Long = 0
     var remoteMax: Int = 32 * 1024
-    val localWindow: Long = 2L * 1024 * 1024
+    val localWindow: Long = SSH_LOCAL_WINDOW
     val incoming = ByteQueue { count ->
         localConsumed += count
         if (localConsumed >= 32 * 1024) {
@@ -1071,10 +1077,10 @@ class SftpChannel(private val session: SshSession) {
         return readAttrs(response, "")
     }
 
-    fun get(path: String): InputStream {
+    fun get(path: String, start: Long = 0L): InputStream {
         val handle = openHandle(3, path, 1)
         return object : InputStream() {
-            private var offset = 0L
+            private var offset = start.coerceAtLeast(0L)
             private var buffer = ByteArray(0)
             private var position = 0
             private var eof = false
@@ -1102,7 +1108,7 @@ class SftpChannel(private val session: SshSession) {
                 packet.writeInt(nextId())
                 packet.writeString(handle)
                 packet.writeLong(offset)
-                packet.writeInt(32 * 1024)
+                packet.writeInt(SFTP_IO_CHUNK)
                 send(packet.toByteArray())
                 val response = readPacket()
                 val type = response.readByte()
@@ -1137,9 +1143,9 @@ class SftpChannel(private val session: SshSession) {
                 closeHandle(handle)
             }
             private fun flushPending(force: Boolean) {
-                while (pending.size() >= 32 * 1024 || (force && pending.size() > 0)) {
+                while (pending.size() >= SFTP_IO_CHUNK || (force && pending.size() > 0)) {
                     val data = pending.toByteArray()
-                    val count = minOf(32 * 1024, data.size)
+                    val count = minOf(SFTP_IO_CHUNK, data.size)
                     val packet = SshWriter()
                     packet.writeByte(6)
                     packet.writeInt(nextId())
@@ -1160,7 +1166,7 @@ class SftpChannel(private val session: SshSession) {
         if (mode < 0) throw IOException("sftp")
         val handle = openHandle(3, path, 0x2 or 0x8 or 0x10)
         try {
-            val buffer = ByteArray(32 * 1024)
+            val buffer = ByteArray(SFTP_IO_CHUNK)
             var offset = 0L
             while (true) {
                 val count = source.read(buffer)
@@ -1273,10 +1279,30 @@ class SftpChannel(private val session: SshSession) {
         val header = ByteArray(4)
         readFully(current.incoming, header)
         val length = ((header[0].toInt() and 0xff) shl 24) or ((header[1].toInt() and 0xff) shl 16) or ((header[2].toInt() and 0xff) shl 8) or (header[3].toInt() and 0xff)
-        if (length < 1 || length > 1024 * 1024) throw IOException("session is down")
+        if (length < 1) throw IOException("session is down")
+        if (length > SFTP_PACKET_LIMIT) {
+            if (length <= SFTP_PACKET_LIMIT * 4) discardIncoming(length)
+            throw IOException(if (length <= SFTP_PACKET_LIMIT * 4) "response is too large" else "session is down")
+        }
         val body = ByteArray(length)
         readFully(current.incoming, body)
         return SshReader(body)
+    }
+
+    private fun discardIncoming(count: Int) {
+        val current = runtime ?: throw IOException("channel is not opened")
+        val dump = ByteArray(65536)
+        var left = count
+        while (left > 0) {
+            val n = minOf(dump.size, left)
+            var offset = 0
+            while (offset < n) {
+                val read = current.incoming.read(dump, offset, n - offset)
+                if (read < 0) throw IOException("pipe closed")
+                offset += read
+            }
+            left -= n
+        }
     }
 
     private fun readFully(source: InputStream, buffer: ByteArray) {

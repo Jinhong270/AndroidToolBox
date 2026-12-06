@@ -321,15 +321,6 @@ fun SshConnectionScreen(
                         shape = MaterialTheme.shapes.small
                     )
                 }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                InfoBanner(
-                    icon = Icons.Default.Lock,
-                    text = stringResource(R.string.cred_local_only),
-                    container = MaterialTheme.colorScheme.tertiaryContainer,
-                    content = MaterialTheme.colorScheme.onTertiaryContainer
-                )
             }
 
             Row(
@@ -417,12 +408,6 @@ private fun ConnectionHero() {
                     color = heroContent
                 )
             }
-            Spacer(modifier = Modifier.height(8.dp))
-            Text(
-                text = stringResource(R.string.ssh_hero_text),
-                style = MaterialTheme.typography.bodyMedium,
-                color = heroContent.copy(alpha = 0.9f)
-            )
         }
     }
 }

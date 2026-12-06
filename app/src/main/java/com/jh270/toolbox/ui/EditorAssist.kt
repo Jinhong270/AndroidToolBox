@@ -196,34 +196,58 @@ internal fun replaceAllEditorMatches(value: TextFieldValue, query: String, repla
 }
 
 internal class EditorHistory(private val maxEntries: Int = 100, private val maxCharacters: Int = 4_000_000) {
-    private val undo = ArrayDeque<TextFieldValue>()
-    private val redo = ArrayDeque<TextFieldValue>()
+    private class Snap(val start: Int, val removed: String, val inserted: String, val before: TextRange, val after: TextRange) {
+        val weight: Int get() = removed.length + inserted.length
+    }
+
+    private val undo = ArrayDeque<Snap>()
+    private val redo = ArrayDeque<Snap>()
     val canUndo: Boolean get() = undo.isNotEmpty()
     val canRedo: Boolean get() = redo.isNotEmpty()
 
     fun record(previous: TextFieldValue, next: TextFieldValue) {
         if (previous.text == next.text) return
-        undo.addLast(previous.copy(composition = null))
+        val (start, removed, inserted) = span(previous.text, next.text)
+        undo.addLast(Snap(start, removed, inserted, previous.selection, next.selection))
         redo.clear()
         trim(undo)
     }
 
     fun undo(current: TextFieldValue): TextFieldValue? {
-        if (undo.isEmpty()) return null
-        redo.addLast(current.copy(composition = null))
+        val snap = undo.removeLastOrNull() ?: return null
+        redo.addLast(snap)
         trim(redo)
-        return undo.removeLast()
+        return TextFieldValue(splice(current.text, snap.start, snap.inserted.length, snap.removed), snap.before)
     }
 
     fun redo(current: TextFieldValue): TextFieldValue? {
-        if (redo.isEmpty()) return null
-        undo.addLast(current.copy(composition = null))
+        val snap = redo.removeLastOrNull() ?: return null
+        undo.addLast(snap)
         trim(undo)
-        return redo.removeLast()
+        return TextFieldValue(splice(current.text, snap.start, snap.removed.length, snap.inserted), snap.after)
     }
 
-    private fun trim(stack: ArrayDeque<TextFieldValue>) {
-        var size = stack.sumOf { it.text.length }
-        while (stack.size > 1 && (stack.size > maxEntries || size > maxCharacters)) size -= stack.removeFirst().text.length
+    private fun span(before: String, after: String): Triple<Int, String, String> {
+        val limit = minOf(before.length, after.length)
+        var start = 0
+        while (start < limit && before[start] == after[start]) start++
+        var endBefore = before.length
+        var endAfter = after.length
+        while (endBefore > start && endAfter > start && before[endBefore - 1] == after[endAfter - 1]) {
+            endBefore--
+            endAfter--
+        }
+        return Triple(start, before.substring(start, endBefore), after.substring(start, endAfter))
+    }
+
+    private fun splice(text: String, start: Int, remove: Int, insert: String): String {
+        val from = start.coerceIn(0, text.length)
+        val to = (from + remove).coerceIn(from, text.length)
+        return text.replaceRange(from, to, insert)
+    }
+
+    private fun trim(stack: ArrayDeque<Snap>) {
+        var size = stack.sumOf { it.weight }
+        while (stack.size > 1 && (stack.size > maxEntries || size > maxCharacters)) size -= stack.removeFirst().weight
     }
 }

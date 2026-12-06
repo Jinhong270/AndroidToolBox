@@ -39,15 +39,21 @@ import java.nio.charset.CodingErrorAction
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.security.MessageDigest
 import java.util.concurrent.Executors
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
 private class NotConnected(message: String) : IllegalStateException(message)
+
+private const val IMAGE_PREVIEW_BYTES = 80L * 1024 * 1024
 
 class SshRepository(private val context: Context) {
     private fun text(id: Int, vararg args: Any): String = context.getString(id, *args)
@@ -468,55 +474,25 @@ class SshRepository(private val context: Context) {
         }
     }
 
-    suspend fun previewFile(file: RemoteFile, maxBytes: Int = 5242880): Result<FilePreview> = remoteCall {
+    suspend fun directoryTarget(path: String): Result<Boolean> = remoteCall {
         runCatching {
             val channel = sftpChannel ?: notConnected()
+            channel.stat(path).isDir
+        }
+    }
 
-            if (file.isDirectory) {
-                return@runCatching FilePreview(
-                    name = file.name,
-                    path = file.path,
-                    size = file.size,
-                    permissions = file.permissions,
-                    modifiedTime = file.modifiedTime,
-                    fileType = FileType.DIRECTORY,
-                    errorMessage = text(R.string.err_folder_preview)
-                )
-            }
-
-            val fileType = if (file.fileType == FileType.UNKNOWN) {
-                determineFileType(file.name, false)
-            } else {
-                file.fileType
-            }
-
-            val readLimit = TEXT_EDIT_LIMIT.coerceAtMost(maxBytes)
-            val outputStream = ByteArrayOutputStream()
-            val inputStream = channel.get(file.path)
-
-            val buffer = ByteArray(4096)
-            var bytesReadTotal = 0
-            var read: Int
-            var truncated = false
-
-            while (inputStream.read(buffer).also { read = it } != -1) {
-                if (bytesReadTotal + read > readLimit) {
-                    val allowed = readLimit - bytesReadTotal
-                    if (allowed > 0) {
-                        outputStream.write(buffer, 0, allowed)
-                        bytesReadTotal += allowed
-                    }
-                    truncated = true
-                    break
-                } else {
-                    outputStream.write(buffer, 0, read)
-                    bytesReadTotal += read
-                }
-            }
-            inputStream.close()
-
-            val bytes = outputStream.toByteArray()
-            if (file.size > bytes.size) truncated = true
+    suspend fun previewFile(file: RemoteFile, maxBytes: Int = TEXT_LOAD_LIMIT): Result<FilePreview> = remoteCall {
+        runCatching {
+            val channel = sftpChannel ?: notConnected()
+            if (file.isDirectory) return@runCatching failedPreview(file, FileType.DIRECTORY, text(R.string.err_folder_preview))
+            val fileType = if (file.fileType == FileType.UNKNOWN) determineFileType(file.name, false) else file.fileType
+            val svg = file.name.endsWith(".svg", ignoreCase = true)
+            if (fileType == FileType.IMAGE && !svg) return@runCatching previewImage(channel, file, fileType)
+            val limit = maxBytes.coerceAtMost(TEXT_LOAD_LIMIT).coerceAtLeast(1)
+            val (raw, hitCap) = channel.get(file.path).use { readCapped(it, limit) }
+            val (bytes, resumeAt) = clipTextBytes(raw, hitCap)
+            val namedText = fileType == FileType.TEXT || svg
+            if (!namedText && looksBinary(bytes)) return@runCatching failedPreview(file, fileType, text(R.string.err_binary_preview))
             editableFilePreview(
                 name = file.name,
                 path = file.path,
@@ -524,9 +500,10 @@ class SshRepository(private val context: Context) {
                 permissions = file.permissions,
                 modifiedTime = file.modifiedTime,
                 bytes = bytes,
-                fileType = fileType,
+                fileType = if (svg) FileType.TEXT else fileType,
                 windows = remotePlatform == RemotePlatform.WINDOWS,
-                truncated = truncated,
+                truncated = hitCap,
+                resumeAt = resumeAt,
             )
         }
     }
@@ -549,82 +526,134 @@ class SshRepository(private val context: Context) {
             val lowerName = archiveFile.name.lowercase()
             val outputStream = ByteArrayOutputStream()
 
+            var hitCap = false
             if (lowerName.endsWith(".zip")) {
-                val inputStream = channel.get(archiveFile.path)
-                val zipIn = openZip(inputStream)
-                var entry: ZipEntry?
-                var found = false
-                val buffer = ByteArray(4096)
-                while (zipIn.nextEntry.also { entry = it } != null) {
-                    val e = entry!!
-                    if (e.name == entryPath || e.name.trimEnd('/') == entryPath.trimEnd('/')) {
-                        found = true
-                        var read: Int
-                        while (zipIn.read(buffer).also { read = it } != -1) {
-                            outputStream.write(buffer, 0, read)
+                val streamed = if (remotePlatform != RemotePlatform.WINDOWS) {
+                    runCatching {
+                        val sess = session ?: notConnected()
+                        val execChan = sess.openChannel("exec") as ExecChannel
+                        execChan.setCommand("unzip -p ${shellQuote(archiveFile.path)} ${shellQuote(entryPath)}")
+                        execChan.connect(15000)
+                        val capped = execChan.inputStream.use { readCapped(it, TEXT_LOAD_LIMIT) }
+                        execChan.disconnect()
+                        if (capped.first.isEmpty()) throw IllegalStateException("empty zip entry")
+                        capped
+                    }.getOrElse { error ->
+                        if (isTransportFailure(error)) throw error
+                        null
+                    }
+                } else null
+                if (streamed != null) {
+                    outputStream.write(streamed.first)
+                    hitCap = streamed.second
+                } else {
+                    val inputStream = channel.get(archiveFile.path)
+                    val zipIn = openZip(inputStream)
+                    var entry: ZipEntry?
+                    var found = false
+                    while (zipIn.nextEntry.also { entry = it } != null) {
+                        val e = entry!!
+                        if (e.name == entryPath || e.name.trimEnd('/') == entryPath.trimEnd('/')) {
+                            found = true
+                            val capped = readCapped(zipIn, TEXT_LOAD_LIMIT)
+                            outputStream.write(capped.first)
+                            hitCap = capped.second
+                            zipIn.closeEntry()
+                            break
                         }
                         zipIn.closeEntry()
-                        break
                     }
-                    zipIn.closeEntry()
+                    zipIn.close()
+                    inputStream.close()
+                    if (!found) throw IllegalStateException(text(R.string.err_archive_missing, entryPath))
                 }
-                zipIn.close()
-                inputStream.close()
-
-                if (!found) throw IllegalStateException(text(R.string.err_archive_missing, entryPath))
             } else if (lowerName.endsWith(".7z")) {
-                outputStream.write(readSevenZEntryContent(channel, archiveFile.path, entryPath))
+                val capped = readSevenZEntryContent(channel, archiveFile.path, entryPath)
+                outputStream.write(capped.first)
+                hitCap = capped.second
             } else {
                 try {
-                    if (remotePlatform == RemotePlatform.WINDOWS) {
-                        throw IllegalStateException("use local tar")
-                    }
+                    if (remotePlatform == RemotePlatform.WINDOWS) throw IllegalStateException("use local tar")
                     val sess = session ?: notConnected()
-                    val cmd = tarReadCommand(archiveFile, entryPath)
                     val execChan = sess.openChannel("exec") as ExecChannel
-                    execChan.setCommand(cmd)
-                    val inStream = execChan.inputStream
+                    execChan.setCommand(tarReadCommand(archiveFile, entryPath))
                     execChan.connect(15000)
-                    val buffer = ByteArray(4096)
-                    var read: Int
-                    while (inStream.read(buffer).also { read = it } != -1) {
-                        outputStream.write(buffer, 0, read)
-                    }
+                    val capped = execChan.inputStream.use { readCapped(it, TEXT_LOAD_LIMIT) }
                     execChan.disconnect()
-                    if (outputStream.size() == 0) throw IllegalStateException("empty tar entry")
+                    if (capped.first.isEmpty()) throw IllegalStateException("empty tar entry")
+                    outputStream.write(capped.first)
+                    hitCap = capped.second
                 } catch (e: Exception) {
                     if (isTransportFailure(e)) throw e
                     outputStream.reset()
-                    outputStream.write(readTarEntryLocal(channel, archiveFile, entryPath))
+                    val capped = readTarEntryLocal(channel, archiveFile, entryPath)
+                    outputStream.write(capped.first)
+                    hitCap = capped.second
                 }
             }
 
-            val bytes = outputStream.toByteArray()
+            val raw = outputStream.toByteArray()
+            val (bytes, _) = clipTextBytes(raw, hitCap)
             val innerName = entryPath.trimEnd('/').substringAfterLast('/')
             val innerType = determineFileType(innerName, false)
-            val limit = TEXT_EDIT_LIMIT
-            val truncated = bytes.size > limit
-            val slice = if (truncated) bytes.copyOf(limit) else bytes
-            editableFilePreview(
+            val entryFile = RemoteFile(innerName, "${archiveFile.name}/$entryPath", false, raw.size.toLong(), "-rw-r--r--", modifiedTime = System.currentTimeMillis(), fileType = innerType)
+            if (innerType == FileType.IMAGE && !innerName.endsWith(".svg", true)) {
+                if (hitCap) return@runCatching failedPreview(entryFile, innerType, text(R.string.err_preview_too_large))
+                val image = decodeImageBytes(innerName, bytes) ?: return@runCatching failedPreview(entryFile, innerType, text(R.string.err_preview))
+                return@runCatching FilePreview(
+                    name = innerName,
+                    path = entryFile.path,
+                    size = raw.size.toLong(),
+                    permissions = "-rw-r--r--",
+                    modifiedTime = entryFile.modifiedTime,
+                    imageData = image,
+                    fileType = innerType,
+                    editable = false,
+                )
+            }
+            if (innerType != FileType.TEXT && innerType != FileType.UNKNOWN && looksBinary(bytes)) {
+                failedPreview(entryFile, innerType, text(R.string.err_binary_preview))
+            } else editableFilePreview(
                 name = innerName,
                 path = "${archiveFile.name}/$entryPath",
-                size = bytes.size.toLong(),
+                size = raw.size.toLong(),
                 permissions = "-rw-r--r--",
                 modifiedTime = System.currentTimeMillis(),
-                bytes = slice,
+                bytes = bytes,
                 fileType = innerType,
                 windows = remotePlatform == RemotePlatform.WINDOWS,
-                truncated = truncated,
+                truncated = hitCap,
             )
         }
     }
 
-    suspend fun saveFileContent(path: String, content: String, charsetName: String = "UTF-8"): Result<Unit> = remoteCall {
+    suspend fun saveFileContent(
+        path: String,
+        content: String,
+        charsetName: String = "UTF-8",
+        resumeAt: Long = 0L,
+        preserveTail: Boolean = false,
+    ): Result<Long> = remoteCall {
         runCatching {
             val channel = sftpChannel ?: notConnected()
-            val bytes = encodeEditableText(content, charsetName)
-            val inputStream = ByteArrayInputStream(bytes)
-            channel.put(inputStream, path, SftpChannel.OVERWRITE)
+            val prefix = encodeEditableText(content, charsetName)
+            if (!preserveTail && resumeAt <= 0L) {
+                ByteArrayInputStream(prefix).use { channel.put(it, path, SftpChannel.OVERWRITE) }
+                0L
+            } else {
+                val tailAt = resumeAt.coerceAtLeast(0L)
+                val temp = File.createTempFile("toolbox_save_", ".bin")
+                try {
+                    FileOutputStream(temp).use { out ->
+                        out.write(prefix)
+                        channel.get(path, tailAt).use { input -> input.copyTo(out, 131072) }
+                    }
+                    FileInputStream(temp).use { channel.put(it, path, SftpChannel.OVERWRITE) }
+                    prefix.size.toLong()
+                } finally {
+                    temp.delete()
+                }
+            }
         }
     }
 
@@ -920,42 +949,59 @@ class SshRepository(private val context: Context) {
     }
 
     private fun readZipEntries(channel: SftpChannel, path: String): List<ArchiveEntryItem> {
-        val entries = mutableListOf<ArchiveEntryItem>()
-        val inputStream = channel.get(path)
-        val zipIn = openZip(inputStream)
-        var entry: ZipEntry?
-        while (zipIn.nextEntry.also { entry = it } != null) {
-            val e = entry!!
-            val rawName = e.name.trimEnd('/')
-            if (rawName.isNotBlank()) {
-                entries.add(
-                    ArchiveEntryItem(
-                        path = e.name,
-                        name = rawName.substringAfterLast('/'),
-                        isDirectory = e.isDirectory,
-                        size = if (e.isDirectory) 0L else if (e.size >= 0) e.size else 0L
-                    )
-                )
+        if (remotePlatform != RemotePlatform.WINDOWS) {
+            val sess = session
+            if (sess != null) {
+                try {
+                    val parsed = parseUnzipListing(runExecCapture(sess, "unzip -l ${shellQuote(path)}"))
+                    if (parsed.isNotEmpty()) return parsed
+                } catch (e: Exception) {
+                    if (isTransportFailure(e)) throw e
+                }
             }
-            zipIn.closeEntry()
         }
-        zipIn.close()
-        inputStream.close()
-        return entries
+        val temp = downloadToTemp(channel, path)
+        try {
+            val entries = mutableListOf<ArchiveEntryItem>()
+            openZipFile(temp).use { zip ->
+                val cursor = zip.entries()
+                while (cursor.hasMoreElements()) {
+                    val entry = cursor.nextElement()
+                    val rawName = entry.name.trimEnd('/')
+                    if (rawName.isNotBlank()) {
+                        entries.add(
+                            ArchiveEntryItem(
+                                path = entry.name,
+                                name = rawName.substringAfterLast('/'),
+                                isDirectory = entry.isDirectory,
+                                size = if (entry.isDirectory) 0L else if (entry.size >= 0) entry.size else 0L
+                            )
+                        )
+                    }
+                }
+            }
+            return entries
+        } finally {
+            temp.delete()
+        }
     }
 
-    private fun downloadToTemp(channel: SftpChannel, path: String): File {
+    private fun downloadToTemp(channel: SftpChannel, path: String, maxBytes: Long = Long.MAX_VALUE): File {
         val tempFile = File.createTempFile("toolbox_archive_", ".tmp")
         try {
-            val fos = FileOutputStream(tempFile)
-            val input = channel.get(path)
-            val buffer = ByteArray(16384)
-            var read: Int
-            while (input.read(buffer).also { read = it } != -1) {
-                fos.write(buffer, 0, read)
+            FileOutputStream(tempFile).use { fos ->
+                channel.get(path).use { input ->
+                    val buffer = ByteArray(131072)
+                    var total = 0L
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        total += read
+                        if (total > maxBytes) throw IOException(text(R.string.err_preview_too_large))
+                        fos.write(buffer, 0, read)
+                    }
+                }
             }
-            input.close()
-            fos.close()
             return tempFile
         } catch (e: Exception) {
             tempFile.delete()
@@ -991,7 +1037,7 @@ class SshRepository(private val context: Context) {
         }
     }
 
-    private fun readSevenZEntryContent(channel: SftpChannel, archivePath: String, entryPath: String): ByteArray {
+    private fun readSevenZEntryContent(channel: SftpChannel, archivePath: String, entryPath: String): Pair<ByteArray, Boolean> {
         val tempFile = downloadToTemp(channel, archivePath)
         try {
             SevenZFile.Builder().setFile(tempFile).get().use { sevenZ ->
@@ -999,13 +1045,14 @@ class SshRepository(private val context: Context) {
                 while (entry != null) {
                     val name = entry.name
                     if (name == entryPath || name.trimEnd('/') == entryPath.trimEnd('/')) {
-                        val out = ByteArrayOutputStream()
-                        val buffer = ByteArray(16384)
-                        var read: Int
-                        while (sevenZ.read(buffer).also { read = it } != -1) {
-                            out.write(buffer, 0, read)
-                        }
-                        return out.toByteArray()
+                        return readCapped(object : InputStream() {
+                            override fun read(): Int {
+                                val one = ByteArray(1)
+                                val count = read(one, 0, 1)
+                                return if (count < 0) -1 else one[0].toInt() and 0xff
+                            }
+                            override fun read(buffer: ByteArray, off: Int, len: Int): Int = sevenZ.read(buffer, off, len)
+                        }, TEXT_LOAD_LIMIT)
                     }
                     entry = sevenZ.nextEntry
                 }
@@ -1045,6 +1092,7 @@ class SshRepository(private val context: Context) {
             return when {
                 lowerName.endsWith(".tar.gz") || lowerName.endsWith(".tgz") -> ps("tar -xzf $archive -C $folder")
                 lowerName.endsWith(".tar") -> ps("tar -xf $archive -C $folder")
+                lowerName.endsWith(".zip") -> ps("Expand-Archive -LiteralPath $archive -DestinationPath $folder -Force")
                 else -> throw IllegalArgumentException(text(R.string.err_windows_extract))
             }
         }
@@ -1218,80 +1266,54 @@ class SshRepository(private val context: Context) {
         val parentDir = RemotePath.parent(file.path)
         val fileName = file.name
         val lowerName = fileName.lowercase()
+        var remoteDone = false
+        try {
+            val sess = session ?: notConnected()
+            executeSshCommand(sess, buildDecompressCommand(parentDir, fileName, lowerName))
+            remoteDone = true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            coroutineContext.ensureActive()
+            if (isTransportFailure(e)) throw e
+        }
+        if (remoteDone) return@workerCall
         when {
-            lowerName.endsWith(".zip") -> decompressZipSFTPFallback(channel, file, parentDir)
+            lowerName.endsWith(".zip") -> decompressZipLocal(channel, file, parentDir)
             lowerName.endsWith(".7z") -> decompressSevenZLocal(channel, file, parentDir)
             lowerName.endsWith(".gz") && !lowerName.endsWith(".tar.gz") -> decompressGzipLocal(channel, file, parentDir)
-            else -> {
-                val sess = session ?: notConnected()
-                try {
-                    executeSshCommand(sess, buildDecompressCommand(parentDir, fileName, lowerName))
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    coroutineContext.ensureActive()
-                    if (isTransportFailure(e)) throw e
-                    when {
-                        lowerName.endsWith(".tar") || lowerName.endsWith(".tgz") || lowerName.endsWith(".tar.gz") -> {
-                            decompressTarLocal(channel, file, parentDir)
-                        }
-                        lowerName.endsWith(".rar") -> throw IllegalArgumentException(text(R.string.err_no_unrar))
-                        else -> throw e
-                    }
-                }
-            }
+            lowerName.endsWith(".tar") || lowerName.endsWith(".tgz") || lowerName.endsWith(".tar.gz") -> decompressTarLocal(channel, file, parentDir)
+            lowerName.endsWith(".rar") -> throw IllegalArgumentException(text(R.string.err_no_unrar))
+            else -> throw IllegalArgumentException(text(R.string.err_extract_format, fileName))
         }
     }
 
-    private fun decompressZipSFTPFallback(channel: SftpChannel, file: RemoteFile, parentDir: String) {
-        val tempZipFile = File.createTempFile("toolbox_decompress_", ".zip")
+    private fun decompressZipLocal(channel: SftpChannel, file: RemoteFile, parentDir: String) {
+        val tempZipFile = downloadToTemp(channel, file.path)
         try {
-            val fos = FileOutputStream(tempZipFile)
-            val inputStream = channel.get(file.path)
-            val buffer = ByteArray(4096)
-            var read: Int
-            while (inputStream.read(buffer).also { read = it } != -1) {
-                fos.write(buffer, 0, read)
-            }
-            inputStream.close()
-            fos.close()
-
-            val fis = FileInputStream(tempZipFile)
-            val zipIn = openZip(fis)
-            var entry: ZipEntry?
-            while (zipIn.nextEntry.also { entry = it } != null) {
-                val e = entry!!
-                val relative = RemotePath.safeRelative(e.name)
-                if (relative == null) {
-                    zipIn.closeEntry()
-                    continue
-                }
-                val targetPath = RemotePath.resolveChild(parentDir, relative)
-                if (targetPath.isEmpty()) {
-                    zipIn.closeEntry()
-                    continue
-                }
-
-                if (e.isDirectory) {
-                    ensureRemoteDir(channel, targetPath)
-                } else {
-                    ensureRemoteDir(channel, RemotePath.parent(targetPath))
-                    val outStream = channel.put(targetPath, SftpChannel.OVERWRITE)
-                    while (zipIn.read(buffer).also { read = it } != -1) {
-                        outStream.write(buffer, 0, read)
+            openZipFile(tempZipFile).use { zip ->
+                val entries = zip.entries()
+                while (entries.hasMoreElements()) {
+                    val entry = entries.nextElement()
+                    val relative = RemotePath.safeRelative(entry.name) ?: continue
+                    val targetPath = RemotePath.resolveChild(parentDir, relative)
+                    if (targetPath.isEmpty()) continue
+                    if (entry.isDirectory || entry.name.endsWith("/")) {
+                        ensureRemoteDir(channel, targetPath)
+                    } else {
+                        ensureRemoteDir(channel, RemotePath.parent(targetPath))
+                        zip.getInputStream(entry).use { input ->
+                            channel.put(input, targetPath, SftpChannel.OVERWRITE)
+                        }
                     }
-                    outStream.close()
                 }
-                zipIn.closeEntry()
             }
-            zipIn.close()
-            fis.close()
         } finally {
             tempZipFile.delete()
         }
     }
 
-    private fun readTarEntryLocal(channel: SftpChannel, file: RemoteFile, entryPath: String): ByteArray {
+    private fun readTarEntryLocal(channel: SftpChannel, file: RemoteFile, entryPath: String): Pair<ByteArray, Boolean> {
         val tempFile = downloadToTemp(channel, file.path)
         try {
             openTar(tempFile, file.name).use { tar ->
@@ -1299,14 +1321,14 @@ class SshRepository(private val context: Context) {
                 while (entry != null) {
                     val name = entry.name
                     if (name == entryPath || name.trimEnd('/') == entryPath.trimEnd('/')) {
-                        val out = ByteArrayOutputStream()
-                        val buffer = ByteArray(16384)
-                        var read = tar.read(buffer)
-                        while (read != -1) {
-                            out.write(buffer, 0, read)
-                            read = tar.read(buffer)
-                        }
-                        return out.toByteArray()
+                        return readCapped(object : InputStream() {
+                            override fun read(): Int {
+                                val one = ByteArray(1)
+                                val count = read(one, 0, 1)
+                                return if (count < 0) -1 else one[0].toInt() and 0xff
+                            }
+                            override fun read(buffer: ByteArray, off: Int, len: Int): Int = tar.read(buffer, off, len)
+                        }, TEXT_LOAD_LIMIT)
                     }
                     entry = tar.nextEntry()
                 }
@@ -1565,6 +1587,118 @@ class SshRepository(private val context: Context) {
                 channel.disconnect()
             } catch (_: Exception) {}
         }
+    }
+
+    private fun readCapped(input: InputStream, limit: Int): Pair<ByteArray, Boolean> {
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(16384)
+        var total = 0
+        while (total < limit) {
+            val read = input.read(buffer, 0, minOf(buffer.size, limit - total))
+            if (read < 0) return out.toByteArray() to false
+            out.write(buffer, 0, read)
+            total += read
+        }
+        return out.toByteArray() to (input.read() >= 0)
+    }
+
+    private fun looksBinary(bytes: ByteArray): Boolean {
+        if (bytes.size >= 2) {
+            val first = bytes[0].toInt() and 0xFF
+            val second = bytes[1].toInt() and 0xFF
+            if (first == 0xFF && second == 0xFE) return false
+            if (first == 0xFE && second == 0xFF) return false
+        }
+        val sample = minOf(bytes.size, 8192)
+        if (sample == 0) return false
+        var controls = 0
+        for (index in 0 until sample) {
+            val value = bytes[index].toInt() and 0xFF
+            if (value == 0) return true
+            if (value < 9 || value in 14..31) controls++
+        }
+        return controls * 10 > sample
+    }
+
+    private fun failedPreview(file: RemoteFile, fileType: FileType, message: String): FilePreview {
+        return FilePreview(
+            name = file.name,
+            path = file.path,
+            size = file.size,
+            permissions = file.permissions,
+            modifiedTime = file.modifiedTime,
+            fileType = fileType,
+            errorMessage = message,
+            editable = false,
+        )
+    }
+
+    private fun previewImage(channel: SftpChannel, file: RemoteFile, fileType: FileType): FilePreview {
+        if (file.size > IMAGE_PREVIEW_BYTES) return failedPreview(file, fileType, text(R.string.err_preview_too_large))
+        val temp = downloadToTemp(channel, file.path, IMAGE_PREVIEW_BYTES)
+        try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(temp.absolutePath, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return failedPreview(file, fileType, text(R.string.err_preview))
+            var sample = 1
+            while (bounds.outWidth / sample > 2560 || bounds.outHeight / sample > 2560) sample *= 2
+            val bitmap = BitmapFactory.decodeFile(temp.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample })
+                ?: return failedPreview(file, fileType, text(R.string.err_preview))
+            val jpeg = file.name.endsWith(".jpg", true) || file.name.endsWith(".jpeg", true)
+            val encoded = ByteArrayOutputStream()
+            bitmap.compress(if (jpeg) Bitmap.CompressFormat.JPEG else Bitmap.CompressFormat.PNG, if (jpeg) 85 else 100, encoded)
+            bitmap.recycle()
+            return FilePreview(
+                name = file.name,
+                path = file.path,
+                size = file.size,
+                permissions = file.permissions,
+                modifiedTime = file.modifiedTime,
+                imageData = encoded.toByteArray(),
+                fileType = fileType,
+                editable = false,
+            )
+        } finally {
+            temp.delete()
+        }
+    }
+
+    private fun decodeImageBytes(name: String, bytes: ByteArray): ByteArray? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (bounds.outWidth / sample > 2560 || bounds.outHeight / sample > 2560) sample *= 2
+        val bitmap = BitmapFactory.decodeByteArray(
+            bytes,
+            0,
+            bytes.size,
+            BitmapFactory.Options().apply { inSampleSize = sample },
+        ) ?: return null
+        val jpeg = name.endsWith(".jpg", true) || name.endsWith(".jpeg", true)
+        val encoded = ByteArrayOutputStream()
+        bitmap.compress(if (jpeg) Bitmap.CompressFormat.JPEG else Bitmap.CompressFormat.PNG, if (jpeg) 85 else 100, encoded)
+        bitmap.recycle()
+        return encoded.toByteArray()
+    }
+
+    private fun openZipFile(file: File): ZipFile {
+        val utf8 = ZipFile(file, Charsets.UTF_8)
+        val broken = try {
+            val entries = utf8.entries()
+            var count = 0
+            var bad = false
+            while (entries.hasMoreElements() && count < 48) {
+                if ('\uFFFD' in entries.nextElement().name) bad = true
+                count++
+            }
+            bad
+        } catch (_: Exception) {
+            true
+        }
+        if (!broken) return utf8
+        utf8.close()
+        return ZipFile(file, charset("GBK"))
     }
 
     private fun determineFileType(filename: String, isDirectory: Boolean): FileType {

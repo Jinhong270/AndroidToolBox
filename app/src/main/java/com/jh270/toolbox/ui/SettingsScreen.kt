@@ -17,7 +17,6 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Palette
-import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
@@ -202,16 +201,6 @@ private fun SettingsMainPage(
                         tint = MaterialTheme.colorScheme.secondary
                     )
                 }
-            }
-
-            item {
-                InfoBanner(
-                    icon = Icons.Default.VerifiedUser,
-                    title = stringResource(R.string.settings_paid_title),
-                    text = stringResource(R.string.settings_paid_text, AppInfo.REPO_LABEL),
-                    container = MaterialTheme.colorScheme.errorContainer,
-                    content = MaterialTheme.colorScheme.onErrorContainer
-                )
             }
 
             item {

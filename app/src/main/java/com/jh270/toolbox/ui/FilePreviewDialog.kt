@@ -1,6 +1,8 @@
 package com.jh270.toolbox.ui
 
+import android.graphics.BitmapFactory
 import android.widget.Toast
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -18,8 +20,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -54,7 +56,7 @@ fun FileEditorScreen(
     val incoming = filePreview?.content
     var editor by remember(bindKey) { mutableStateOf(TextFieldValue(incoming.orEmpty())) }
     val history = remember(bindKey) { EditorHistory() }
-    val writable = filePreview?.takeIf { allowSave && it.editable && !it.truncated && it.content != null }
+    val writable = filePreview?.takeIf { allowSave && it.editable && it.content != null && (it.resumeAt > 0L || !it.truncated) }
     val markdown = filePreview?.let { isMarkdownFile(it.name) && it.content != null } == true
     var markdownMode by remember(bindKey) { mutableStateOf<String?>(null) }
     var showDiscard by remember(bindKey) { mutableStateOf(false) }
@@ -73,22 +75,12 @@ fun FileEditorScreen(
     val indent = remember(bindKey, incoming, language) { editorIndent(incoming.orEmpty(), language) }
     val analysis by produceState(EditorAnalysis("", emptyList(), emptyList()), editor.text, language) {
         val snapshot = editor.text
-        if (snapshot.length > 10_000) delay(80)
-        value = withContext(Dispatchers.Default) { EditorAnalysis(snapshot, sourceSpans(snapshot, language), editorDocumentWords(snapshot)) }
-    }
-    val dark = MaterialTheme.colorScheme.background.luminance() < 0.5f
-    val highlight = remember(dark, language, analysis, wrap) {
-        EditorVisualTransformation(
-            comment = if (dark) Color(0xFF98A6B7) else Color(0xFF617365),
-            string = if (dark) Color(0xFFA8D991) else Color(0xFF25713C),
-            number = if (dark) Color(0xFFFFBC85) else Color(0xFF995000),
-            keyword = if (dark) Color(0xFFC5A5FF) else Color(0xFF7543AD),
-            language = language,
-            type = if (dark) Color(0xFF66D9CC) else Color(0xFF006D77),
-            function = if (dark) Color(0xFFFFD580) else Color(0xFF805A00),
-            property = if (dark) Color(0xFF9CDCFE) else Color(0xFF175F9C),
-            suppliedText = analysis.text, suppliedSpans = analysis.spans, wrap = wrap,
-        )
+        if (snapshot.length > 80_000) {
+            value = EditorAnalysis(snapshot, emptyList(), emptyList())
+        } else {
+            if (snapshot.length > 10_000) delay(80)
+            value = withContext(Dispatchers.Default) { EditorAnalysis(snapshot, sourceSpans(snapshot, language), editorDocumentWords(snapshot)) }
+        }
     }
     fun change(next: TextFieldValue) { history.record(editor, next); editor = next }
     fun indentSelection(outdent: Boolean) {
@@ -142,7 +134,8 @@ fun FileEditorScreen(
                     if (filePreview != null) {
                         Text(filePreview.path, Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), style = MaterialTheme.typography.labelSmall,
                             fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        if (filePreview.truncated) Text(stringResource(R.string.preview_truncated), Modifier.padding(horizontal = 12.dp), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                        if (filePreview.resumeAt > 0L && allowSave) Text(stringResource(R.string.preview_partial), Modifier.padding(horizontal = 12.dp), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                        else if (filePreview.truncated) Text(stringResource(R.string.preview_partial_view), Modifier.padding(horizontal = 12.dp), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                         else if (filePreview.editable && !allowSave) Text(stringResource(R.string.archive_view_only), Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.bodySmall)
                         if (saveErrorMessage != null) Text(saveErrorMessage, Modifier.padding(12.dp), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                     }
@@ -167,12 +160,20 @@ fun FileEditorScreen(
                                 onClose = { showSearch = false; focusRequester.requestFocus() })
                         }
                     }
+                    val imageBytes = filePreview?.imageData
                     when {
                         isLoading -> Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
-                        markdown && markdownMode == "preview" -> {
-                            Text(stringResource(R.string.markdown_offline), Modifier.padding(horizontal = 12.dp, vertical = 4.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            MarkdownPreview(editor.text, Modifier.weight(1f).fillMaxWidth())
+                        imageBytes != null -> {
+                            val bitmap = remember(imageBytes) { BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size) }
+                            if (bitmap != null) {
+                                Image(bitmap.asImageBitmap(), filePreview?.name, Modifier.weight(1f).fillMaxWidth(), contentScale = ContentScale.Fit)
+                            } else {
+                                Box(Modifier.weight(1f).fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
+                                    Text(stringResource(R.string.err_image_preview), color = MaterialTheme.colorScheme.error)
+                                }
+                            }
                         }
+                        markdown && markdownMode == "preview" -> MarkdownPreview(editor.text, Modifier.weight(1f).fillMaxWidth())
                         markdown && markdownMode == null -> Box(Modifier.weight(1f).fillMaxWidth())
                         sourceVisible -> {
                             CodeEditor(
@@ -181,7 +182,7 @@ fun FileEditorScreen(
                                     if (writable == null) editor = editor.copy(selection = next.selection)
                                     else change(assistEditorChange(editor, next, language, indent, analysis.spans.takeIf { analysis.text == editor.text }))
                                 },
-                                readOnly = writable == null, highlight = highlight, wrap = wrap, fontSize = fontSize,
+                                readOnly = writable == null, language = language, wrap = wrap, fontSize = fontSize,
                                 focusRequester = focusRequester, onIndent = ::indentSelection, onUndo = ::undo, onRedo = ::redo,
                                 onFind = { showSearch = true }, onSave = save, modifier = Modifier.weight(1f).fillMaxWidth())
                             val completions = if (writable != null && !showSearch && analysis.text == editor.text) editorCompletions(editor, language, analysis.words, analysis.spans) else emptyList()
@@ -205,7 +206,7 @@ fun FileEditorScreen(
     }
     if (markdown && markdownMode == null && !isLoading) {
         AlertDialog(onDismissRequest = onDismiss,
-            title = { Text(stringResource(R.string.markdown_open_title)) }, text = { Text(stringResource(R.string.markdown_open_message)) },
+            title = { Text(stringResource(R.string.markdown_open_title)) },
             confirmButton = { TextButton(onClick = { markdownMode = "preview" }) { Text(stringResource(R.string.markdown_preview)) } },
             dismissButton = { TextButton(onClick = { markdownMode = "edit" }) { Text(stringResource(if (writable != null) R.string.markdown_edit else R.string.markdown_source)) } })
     }

@@ -326,9 +326,11 @@ fun RemoteFileManagerScreen(
                         Spacer(modifier = Modifier.height(4.dp))
                     }
 
-                    val filteredFiles = activeFiles.filter {
-                        FileVisibility.isVisible(it, uiState.hideSystemFiles, uiState.hideUserFiles) &&
-                            (it.name == ".." || uiState.searchQuery.isBlank() || it.name.contains(uiState.searchQuery, ignoreCase = true))
+                    val filteredFiles = remember(activeFiles, uiState.hideSystemFiles, uiState.hideUserFiles, uiState.searchQuery) {
+                        activeFiles.filter {
+                            FileVisibility.isVisible(it, uiState.hideSystemFiles, uiState.hideUserFiles) &&
+                                (it.name == ".." || uiState.searchQuery.isBlank() || it.name.contains(uiState.searchQuery, ignoreCase = true))
+                        }
                     }
 
                     if (filteredFiles.isEmpty()) {
@@ -393,11 +395,6 @@ fun RemoteFileManagerScreen(
                         Text(stringResource(R.string.hide_user_files), modifier = Modifier.weight(1f))
                         Switch(checked = uiState.hideUserFiles, onCheckedChange = viewModel::setHideUserFiles)
                     }
-                    Text(
-                        stringResource(R.string.file_visibility_explanation),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
                 }
             },
             confirmButton = {
@@ -596,22 +593,11 @@ fun RemoteFileRow(
                         color = MaterialTheme.colorScheme.primary
                     )
                 } else {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = if (file.isDirectory) stringResource(R.string.type_directory) else formatFileSize(file.size),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            text = file.permissions,
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                    Text(
+                        text = if (file.isDirectory) stringResource(R.string.type_directory) else formatFileSize(file.size),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
         }

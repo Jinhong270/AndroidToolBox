@@ -5,7 +5,7 @@ import com.jh270.toolbox.data.FileType
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 
-internal const val TEXT_EDIT_LIMIT = 204800
+internal const val TEXT_LOAD_LIMIT = 4 * 1024 * 1024
 
 internal data class DecodedText(val text: String, val charsetName: String)
 
@@ -55,22 +55,59 @@ internal fun editableFilePreview(
     fileType: FileType,
     windows: Boolean,
     truncated: Boolean,
+    resumeAt: Long = 0L,
 ): FilePreview {
     val decoded = decodeEditableText(bytes, windows)
-    val over = decoded.text.length > TEXT_EDIT_LIMIT
-    val text = if (over) decoded.text.take(TEXT_EDIT_LIMIT) else decoded.text
     return FilePreview(
         name = name,
         path = path,
         size = size,
         permissions = permissions,
         modifiedTime = modifiedTime,
-        content = text,
+        content = decoded.text,
         charsetName = decoded.charsetName,
         fileType = fileType,
         editable = true,
-        truncated = truncated || over,
+        truncated = truncated,
+        resumeAt = if (truncated) resumeAt else 0L,
     )
+}
+
+internal fun clipTextBytes(bytes: ByteArray, truncated: Boolean): Pair<ByteArray, Long> {
+    if (!truncated || bytes.isEmpty()) return bytes to 0L
+    var end = bytes.size
+    if (bytes.size >= 2) {
+        val b0 = bytes[0].toInt() and 0xFF
+        val b1 = bytes[1].toInt() and 0xFF
+        if ((b0 == 0xFF && b1 == 0xFE) || (b0 == 0xFE && b1 == 0xFF)) {
+            end -= end % 2
+            if (end <= 0) end = bytes.size - bytes.size % 2
+            return bytes.copyOf(end.coerceAtLeast(0)) to end.coerceAtLeast(0).toLong()
+        }
+    }
+    val newline = bytes.lastIndexOf(10)
+    end = if (newline > bytes.size / 2) newline + 1 else utf8SafeEnd(bytes)
+    if (end <= 0) end = bytes.size
+    return bytes.copyOf(end) to end.toLong()
+}
+
+private fun utf8SafeEnd(bytes: ByteArray): Int {
+    var index = bytes.size - 1
+    var continuation = 0
+    while (index >= 0 && continuation < 3 && (bytes[index].toInt() and 0xC0) == 0x80) {
+        index--
+        continuation++
+    }
+    if (index < 0) return bytes.size
+    val lead = bytes[index].toInt() and 0xFF
+    val need = when {
+        lead and 0x80 == 0 -> 1
+        lead and 0xE0 == 0xC0 -> 2
+        lead and 0xF0 == 0xE0 -> 3
+        lead and 0xF8 == 0xF0 -> 4
+        else -> 1
+    }
+    return if (bytes.size - index < need) index else bytes.size
 }
 
 private fun utf16Charset(bytes: ByteArray): String? {

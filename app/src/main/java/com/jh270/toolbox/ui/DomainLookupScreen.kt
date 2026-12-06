@@ -59,7 +59,6 @@ import com.jh270.toolbox.R
 import com.jh270.toolbox.domain.ContactInfo
 import com.jh270.toolbox.domain.DomainDates
 import com.jh270.toolbox.domain.DomainRecord
-import com.jh270.toolbox.domain.RecordSource
 import com.jh270.toolbox.domain.sourceLabel
 
 @Composable
@@ -114,7 +113,7 @@ fun DomainLookupScreen(
                         }
                     )
                 }
-                else -> item { IntroBlock() }
+                else -> Unit
             }
         }
     }
@@ -201,15 +200,6 @@ private fun RecentRow(recent: List<String>, onPick: (String) -> Unit) {
             }
         }
     }
-}
-
-@Composable
-private fun IntroBlock() {
-    InfoBanner(
-        icon = Icons.Default.Public,
-        title = stringResource(R.string.domain_intro_title),
-        text = stringResource(R.string.domain_intro_text)
-    )
 }
 
 @Composable
@@ -307,29 +297,12 @@ private fun DomainResult(record: DomainRecord) {
                 }
             }
         }
-        if (record.sparse) {
-            InfoBanner(
-                icon = Icons.Default.Public,
-                title = stringResource(R.string.domain_sparse_title),
-                text = stringResource(R.string.domain_sparse_text)
-            )
-        }
         SectionHeader(stringResource(R.string.section_source))
         OutlinedPanel {
             Text(
                 text = record.sourceLabel(),
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.Bold
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = if (record.source == RecordSource.RDAP) {
-                    stringResource(R.string.source_rdap)
-                } else {
-                    stringResource(R.string.source_whois)
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Spacer(modifier = Modifier.height(12.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

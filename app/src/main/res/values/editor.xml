@@ -16,4 +16,9 @@
     <string name="editor_next">Next</string>
     <string name="editor_replace">Replace</string>
     <string name="editor_replace_all">Replace all</string>
+    <string name="preview_partial">Showing the start. Saving keeps the rest.</string>
+    <string name="preview_partial_view">Showing the start of this file.</string>
+    <string name="err_binary_preview">This file is not text.</string>
+    <string name="err_image_preview">Could not preview this image.</string>
+    <string name="err_preview_too_large">File is too large to preview.</string>
 </resources>

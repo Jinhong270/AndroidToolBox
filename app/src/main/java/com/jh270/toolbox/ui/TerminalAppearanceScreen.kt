@@ -19,7 +19,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -93,11 +92,6 @@ fun TerminalAppearanceScreen(
                 )
 
                 SectionHeader(stringResource(R.string.section_highlight))
-                Text(
-                    text = stringResource(R.string.highlight_hint),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
                 SwatchGrid(
                     choices = SelectionChoices,
                     selected = uiState.terminalSelection,
@@ -121,13 +115,6 @@ fun TerminalAppearanceScreen(
                         Text(stringResource(R.string.restore_colors))
                     }
                 }
-
-                InfoBanner(
-                    icon = Icons.Default.Palette,
-                    text = stringResource(R.string.colors_note),
-                    container = MaterialTheme.colorScheme.tertiaryContainer,
-                    content = MaterialTheme.colorScheme.onTertiaryContainer
-                )
             }
 
             TerminalColorPreview(
