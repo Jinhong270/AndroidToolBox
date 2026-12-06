@@ -114,19 +114,21 @@ internal fun ToolBoxScaffold(
                     },
                     title = {
                         Column {
-                            if (autoSizeTitle) {
-                                AdaptiveTitleText(
-                                    text = title,
-                                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-                                    minFontSize = 14.sp,
-                                    maxLines = 2
-                                )
-                            } else {
-                                Text(
-                                    text = title,
-                                    style = MaterialTheme.typography.titleLarge,
-                                    fontWeight = FontWeight.Bold
-                                )
+                            if (title.isNotEmpty()) {
+                                if (autoSizeTitle) {
+                                    AdaptiveTitleText(
+                                        text = title,
+                                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                                        minFontSize = 14.sp,
+                                        maxLines = 2
+                                    )
+                                } else {
+                                    Text(
+                                        text = title,
+                                        style = MaterialTheme.typography.titleLarge,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
                             }
                             if (subtitle != null) {
                                 Text(

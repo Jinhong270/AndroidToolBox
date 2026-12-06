@@ -21,4 +21,20 @@
     <string name="err_binary_preview">这不是文本文件。</string>
     <string name="err_image_preview">无法预览这张图片。</string>
     <string name="err_preview_too_large">文件太大，无法预览。</string>
+    <string name="open_as_text">作为文本打开</string>
+    <string name="open_as_image">作为图片打开</string>
+    <string name="transfer_send">发送</string>
+    <string name="transfer_receive">接收</string>
+    <string name="transfer_sending">正在发送文件</string>
+    <string name="transfer_receiving">正在接收 %1$s</string>
+    <string name="transfer_match">SHA256 一致</string>
+    <string name="transfer_mismatch">SHA256 不一致</string>
+    <string name="transfer_local">本地 SHA256</string>
+    <string name="transfer_remote">远程 SHA256</string>
+    <string name="transfer_done">传输已校验</string>
+    <string name="err_transfer_dir">请选择文件。</string>
+    <string name="err_transfer_hash">无法校验 SHA256。</string>
+    <string name="err_archive_edit">服务器无法更新这个压缩包。</string>
+    <string name="cd_send">发送文件</string>
+    <string name="cd_receive">接收文件</string>
 </resources>

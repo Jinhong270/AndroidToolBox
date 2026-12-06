@@ -1,6 +1,9 @@
 package com.jh270.toolbox.ssh
 
 import android.content.Context
+import android.net.Uri
+import android.provider.DocumentsContract
+import android.provider.OpenableColumns
 import com.jh270.toolbox.R
 import com.jh270.toolbox.sshnet.ExecChannel
 import com.jh270.toolbox.sshnet.ShellChannel
@@ -18,6 +21,7 @@ import com.jh270.toolbox.data.RemotePath
 import com.jh270.toolbox.data.RemotePlatform
 import com.jh270.toolbox.data.RemotePlatformDetector
 import com.jh270.toolbox.data.SshConfig
+import com.jh270.toolbox.data.TransferCheck
 import com.jh270.toolbox.archive.TarInput
 import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry
 import org.apache.commons.compress.archivers.sevenz.SevenZFile
@@ -51,6 +55,31 @@ import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 
 private class NotConnected(message: String) : IllegalStateException(message)
+
+private class LoadedEntry(val bytes: ByteArray, val hitCap: Boolean, val path: String)
+
+private class StreamedBytes(val data: ByteArray, val hitCap: Boolean)
+
+private class HashingInputStream(
+    private val source: InputStream,
+    private val digest: MessageDigest,
+) : InputStream() {
+    override fun read(): Int {
+        val value = source.read()
+        if (value >= 0) digest.update(value.toByte())
+        return value
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        val count = source.read(buffer, offset, length)
+        if (count > 0) digest.update(buffer, offset, count)
+        return count
+    }
+
+    override fun close() {
+        source.close()
+    }
+}
 
 private const val IMAGE_PREVIEW_BYTES = 80L * 1024 * 1024
 
@@ -523,19 +552,17 @@ class SshRepository(private val context: Context) {
         }
     }
 
-    suspend fun previewArchiveEntry(archiveFile: RemoteFile, entryPath: String): Result<FilePreview> = remoteCall {
+    suspend fun previewArchiveEntry(archiveFile: RemoteFile, entryPath: String, openAs: FileType? = null): Result<FilePreview> = remoteCall {
         runCatching {
             val channel = sftpChannel ?: notConnected()
-            val lowerName = archiveFile.name.lowercase()
-            val (raw, hitCap) = when {
-                lowerName.endsWith(".zip") -> readZipEntryContent(channel, archiveFile.path, entryPath)
-                lowerName.endsWith(".7z") -> readSevenZEntryContent(channel, archiveFile.path, entryPath)
-                else -> readTarEntryLocal(channel, archiveFile, entryPath)
-            }
             val innerName = entryPath.trimEnd('/').substringAfterLast('/').substringAfterLast('\\')
-            val innerPath = normalizeEntry(entryPath)
-            val innerType = determineFileType(innerName, false)
-            if (innerType == FileType.IMAGE && !innerName.endsWith(".svg", true) && !hitCap) {
+            val innerType = if (openAs == FileType.TEXT || openAs == FileType.IMAGE) openAs else determineFileType(innerName, false)
+            val svg = innerName.endsWith(".svg", ignoreCase = true)
+            val limit = if (openAs != FileType.TEXT && innerType == FileType.IMAGE && !svg) IMAGE_PREVIEW_BYTES.toInt() else TEXT_LOAD_LIMIT
+            val loaded = loadArchiveEntry(channel, archiveFile, entryPath, limit)
+            val raw = loaded.bytes
+            val innerPath = normalizeEntry(loaded.path).ifBlank { normalizeEntry(entryPath) }
+            if (openAs != FileType.TEXT && innerType == FileType.IMAGE && !svg && !loaded.hitCap) {
                 val image = decodeImageBytes(innerName, raw)
                 if (image != null) {
                     return@runCatching FilePreview(
@@ -550,7 +577,9 @@ class SshRepository(private val context: Context) {
                     )
                 }
             }
-            val (bytes, _) = clipTextBytes(raw, hitCap)
+            val textHit = loaded.hitCap || raw.size > TEXT_LOAD_LIMIT
+            val clipped = if (raw.size > TEXT_LOAD_LIMIT) raw.copyOf(TEXT_LOAD_LIMIT) else raw
+            val (bytes, resumeAt) = clipTextBytes(clipped, textHit)
             editableFilePreview(
                 name = innerName,
                 path = innerPath,
@@ -558,10 +587,120 @@ class SshRepository(private val context: Context) {
                 permissions = "-rw-r--r--",
                 modifiedTime = System.currentTimeMillis(),
                 bytes = bytes,
-                fileType = innerType,
+                fileType = if (svg) FileType.TEXT else innerType,
                 windows = remotePlatform == RemotePlatform.WINDOWS,
-                truncated = hitCap,
+                truncated = textHit,
+                resumeAt = resumeAt,
             )
+        }
+    }
+
+    suspend fun saveArchiveEntry(
+        archiveFile: RemoteFile,
+        entryPath: String,
+        content: String,
+        charsetName: String = "UTF-8",
+        resumeAt: Long = 0L,
+        preserveTail: Boolean = false,
+    ): Result<Long> = remoteCall {
+        runCatching {
+            val channel = sftpChannel ?: notConnected()
+            val sess = session ?: notConnected()
+            val kind = archiveKind(archiveFile.name)
+            if (kind.isEmpty()) throw IllegalArgumentException(text(R.string.err_archive_edit))
+            val entry = RemotePath.safeRelative(entryPath) ?: throw IllegalArgumentException(text(R.string.err_archive_missing, entryPath))
+            val prefix = encodeEditableText(content, charsetName)
+            val scratch = RemotePath.join(RemotePath.parent(archiveFile.path), ".toolbox-" + java.util.UUID.randomUUID().toString())
+            val windows = remotePlatform == RemotePlatform.WINDOWS
+            val scriptPath = scratch + if (windows) ".ps1" else ".sh"
+            try {
+                ByteArrayInputStream(prefix).use { channel.put(it, scratch, SftpChannel.OVERWRITE) }
+                val script = if (windows) {
+                    windowsArchiveScript(kind, archiveFile.path, entry, scratch, resumeAt, preserveTail)
+                } else {
+                    unixArchiveScript(kind, archiveFile.path, entry, scratch, resumeAt, preserveTail)
+                }
+                val encoded = script.toByteArray(Charsets.UTF_8)
+                val scriptBytes = if (windows) byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()) + encoded else encoded
+                ByteArrayInputStream(scriptBytes).use { channel.put(it, scriptPath, SftpChannel.OVERWRITE) }
+                val command = if (windows) {
+                    val win = remoteShellPath(scriptPath).replace("\"", "")
+                    "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"$win\""
+                } else {
+                    "sh ${shellQuote(scriptPath)}"
+                }
+                try {
+                    executeSshCommand(sess, command)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (isTransportFailure(e)) throw e
+                    if (isToolMissing(e) || e.message.isNullOrBlank()) throw IllegalStateException(text(R.string.err_archive_edit))
+                    throw e
+                }
+                if (preserveTail) prefix.size.toLong() else 0L
+            } finally {
+                try { channel.rm(scriptPath) } catch (_: Exception) {}
+                try { channel.rm(scratch) } catch (_: Exception) {}
+            }
+        }
+    }
+
+    suspend fun sendLocalFiles(uris: List<Uri>, remoteDir: String): Result<List<TransferCheck>> = remoteCall {
+        runCatching {
+            val channel = sftpChannel ?: notConnected()
+            val sess = session ?: notConnected()
+            val checks = mutableListOf<TransferCheck>()
+            for (uri in uris) {
+                val name = localDisplayName(uri)
+                val remotePath = RemotePath.join(remoteDir, name)
+                val input = context.contentResolver.openInputStream(uri) ?: throw IOException(text(R.string.err_transfer_hash))
+                val digest = MessageDigest.getInstance("SHA-256")
+                val localHash = HashingInputStream(input, digest).use { hashed ->
+                    channel.put(hashed, remotePath, SftpChannel.OVERWRITE)
+                    sha256Hex(digest)
+                }
+                val remoteHash = remoteSha256(sess, channel, remotePath)
+                val matched = localHash.equals(remoteHash, ignoreCase = true)
+                checks += TransferCheck(name, sent = true, localSha256 = localHash, remoteSha256 = remoteHash, matched = matched)
+                if (!matched) {
+                    try { channel.rm(remotePath) } catch (_: Exception) {}
+                    return@runCatching checks
+                }
+            }
+            checks
+        }
+    }
+
+    suspend fun receiveLocalFile(file: RemoteFile, destination: Uri): Result<TransferCheck> = remoteCall {
+        runCatching {
+            if (file.isDirectory) throw IllegalArgumentException(text(R.string.err_transfer_dir))
+            val channel = sftpChannel ?: notConnected()
+            val sess = session ?: notConnected()
+            val remoteCommandHash = tryRemoteSha256(sess, file.path)
+            val output = context.contentResolver.openOutputStream(destination) ?: throw IOException(text(R.string.err_transfer_hash))
+            val digest = MessageDigest.getInstance("SHA-256")
+            try {
+                output.use { out ->
+                    channel.get(file.path).use { input ->
+                        val buffer = ByteArray(131072)
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            out.write(buffer, 0, read)
+                            digest.update(buffer, 0, read)
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                deleteDocument(destination)
+                throw e
+            }
+            val localHash = sha256Hex(digest)
+            val remoteHash = remoteCommandHash ?: sftpSha256(channel, file.path)
+            val matched = localHash.equals(remoteHash, ignoreCase = true)
+            if (!matched) deleteDocument(destination)
+            TransferCheck(file.name, sent = false, localSha256 = localHash, remoteSha256 = remoteHash, matched = matched)
         }
     }
 
@@ -904,12 +1043,13 @@ class SshRepository(private val context: Context) {
         }
     }
 
-    private fun readZipEntryContent(channel: SftpChannel, archivePath: String, entryPath: String): Pair<ByteArray, Boolean> {
+    private fun readZipEntryContent(channel: SftpChannel, archivePath: String, entryPath: String, limit: Int): LoadedEntry {
         val temp = downloadToTemp(channel, archivePath)
         try {
             openZipFile(temp).use { zip ->
                 val entry = findZipEntry(zip, entryPath) ?: throw IllegalStateException(text(R.string.err_archive_missing, entryPath))
-                zip.getInputStream(entry).use { return readCapped(it, TEXT_LOAD_LIMIT) }
+                val (bytes, hit) = zip.getInputStream(entry).use { readCapped(it, limit) }
+                return LoadedEntry(bytes, hit, normalizeEntry(entry.name))
             }
         } finally {
             temp.delete()
@@ -991,6 +1131,20 @@ class SshRepository(private val context: Context) {
     }
 
     private fun readSevenZEntries(channel: SftpChannel, path: String): List<ArchiveEntryItem> {
+        val sess = session
+        if (sess != null) {
+            try {
+                val command = if (remotePlatform == RemotePlatform.WINDOWS) {
+                    ps("7z l -slt ${psQuote(remoteShellPath(path))}")
+                } else {
+                    "7z l -slt ${shellQuote(path)}"
+                }
+                val parsed = parseSevenZListing(runExecCapture(sess, command))
+                if (parsed.isNotEmpty()) return parsed
+            } catch (e: Exception) {
+                if (isTransportFailure(e)) throw e
+            }
+        }
         val tempFile = downloadToTemp(channel, path)
         try {
             val entries = mutableListOf<ArchiveEntryItem>()
@@ -1018,7 +1172,7 @@ class SshRepository(private val context: Context) {
         }
     }
 
-    private fun readSevenZEntryContent(channel: SftpChannel, archivePath: String, entryPath: String): Pair<ByteArray, Boolean> {
+    private fun readSevenZEntryContent(channel: SftpChannel, archivePath: String, entryPath: String, limit: Int): LoadedEntry {
         val tempFile = downloadToTemp(channel, archivePath)
         try {
             SevenZFile.Builder().setFile(tempFile).get().use { sevenZ ->
@@ -1026,14 +1180,15 @@ class SshRepository(private val context: Context) {
                 while (entry != null) {
                     val name = entry.name
                     if (sameEntry(name, entryPath)) {
-                        return readCapped(object : InputStream() {
+                        val (bytes, hit) = readCapped(object : InputStream() {
                             override fun read(): Int {
                                 val one = ByteArray(1)
                                 val count = read(one, 0, 1)
                                 return if (count < 0) -1 else one[0].toInt() and 0xff
                             }
                             override fun read(buffer: ByteArray, off: Int, len: Int): Int = sevenZ.read(buffer, off, len)
-                        }, TEXT_LOAD_LIMIT)
+                        }, limit)
+                        return LoadedEntry(bytes, hit, normalizeEntry(name))
                     }
                     entry = sevenZ.nextEntry
                 }
@@ -1294,7 +1449,7 @@ class SshRepository(private val context: Context) {
         }
     }
 
-    private fun readTarEntryLocal(channel: SftpChannel, file: RemoteFile, entryPath: String): Pair<ByteArray, Boolean> {
+    private fun readTarEntryLocal(channel: SftpChannel, file: RemoteFile, entryPath: String, limit: Int): LoadedEntry {
         val tempFile = downloadToTemp(channel, file.path)
         try {
             openTar(tempFile, file.name).use { tar ->
@@ -1302,14 +1457,15 @@ class SshRepository(private val context: Context) {
                 while (entry != null) {
                     val name = entry.name
                     if (sameEntry(name, entryPath)) {
-                        return readCapped(object : InputStream() {
+                        val (bytes, hit) = readCapped(object : InputStream() {
                             override fun read(): Int {
                                 val one = ByteArray(1)
                                 val count = read(one, 0, 1)
                                 return if (count < 0) -1 else one[0].toInt() and 0xff
                             }
                             override fun read(buffer: ByteArray, off: Int, len: Int): Int = tar.read(buffer, off, len)
-                        }, TEXT_LOAD_LIMIT)
+                        }, limit)
+                        return LoadedEntry(bytes, hit, normalizeEntry(name))
                     }
                     entry = tar.nextEntry()
                 }
@@ -1666,6 +1822,510 @@ class SshRepository(private val context: Context) {
         if (!broken) return utf8
         utf8.close()
         return ZipFile(file, charset("GBK"))
+    }
+
+    private fun loadArchiveEntry(channel: SftpChannel, file: RemoteFile, entryPath: String, limit: Int): LoadedEntry {
+        val sess = session
+        if (sess != null) {
+            val kind = archiveKind(file.name)
+            val attempts = if (kind == "gz") {
+                listOf(normalizeEntry(entryPath).ifBlank { file.name })
+            } else {
+                listOfNotNull(normalizeEntry(entryPath).ifBlank { null }, rootedEntry(file.name, entryPath)).distinct()
+            }
+            var last: Exception? = null
+            for (candidate in attempts) {
+                val command = archiveStreamCommand(file, candidate) ?: continue
+                try {
+                    val streamed = runExecBytes(sess, command, limit)
+                    return LoadedEntry(streamed.data, streamed.hitCap, normalizeEntry(candidate).ifBlank { normalizeEntry(entryPath) })
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (isTransportFailure(e)) throw e
+                    last = e
+                    if (isToolMissing(e)) break
+                    if (candidate != attempts.last()) continue
+                }
+            }
+            if (last != null && isMissingEntry(last) && !isToolMissing(last)) throw last
+        }
+        return loadArchiveEntryLocal(channel, file, entryPath, limit)
+    }
+
+    private fun loadArchiveEntryLocal(channel: SftpChannel, file: RemoteFile, entryPath: String, limit: Int): LoadedEntry {
+        val lower = file.name.lowercase()
+        return when {
+            lower.endsWith(".zip") -> readZipEntryContent(channel, file.path, entryPath, limit)
+            lower.endsWith(".7z") -> readSevenZEntryContent(channel, file.path, entryPath, limit)
+            lower.endsWith(".gz") && !lower.endsWith(".tar.gz") && !lower.endsWith(".tgz") -> readGzipLocal(channel, file, limit)
+            else -> readTarEntryLocal(channel, file, entryPath, limit)
+        }
+    }
+
+    private fun readGzipLocal(channel: SftpChannel, file: RemoteFile, limit: Int): LoadedEntry {
+        val temp = downloadToTemp(channel, file.path)
+        try {
+            gzipInput(FileInputStream(temp)).use { input ->
+                val (bytes, hit) = readCapped(input, limit)
+                val inner = if (file.name.length > 3 && file.name.endsWith(".gz", true)) file.name.dropLast(3) else file.name
+                return LoadedEntry(bytes, hit, normalizeEntry(inner).ifBlank { file.name })
+            }
+        } finally {
+            temp.delete()
+        }
+    }
+
+    private fun archiveKind(name: String): String {
+        val lower = name.lowercase()
+        return when {
+            lower.endsWith(".tar.gz") || lower.endsWith(".tgz") -> "tar.gz"
+            lower.endsWith(".tar") -> "tar"
+            lower.endsWith(".zip") -> "zip"
+            lower.endsWith(".7z") -> "7z"
+            lower.endsWith(".gz") -> "gz"
+            else -> ""
+        }
+    }
+
+    private fun rootedEntry(archiveName: String, entryPath: String): String? {
+        val root = normalizeEntry(archiveName)
+        val entry = normalizeEntry(entryPath)
+        if (root.isEmpty() || entry.isEmpty() || entry == root || entry.startsWith("$root/")) return null
+        return "$root/$entry"
+    }
+
+    private fun archiveStreamCommand(file: RemoteFile, entryPath: String): String? {
+        val kind = archiveKind(file.name)
+        if (kind.isEmpty()) return null
+        if (remotePlatform == RemotePlatform.WINDOWS) {
+            val archive = psQuote(remoteShellPath(file.path))
+            if (kind == "gz") return ps("tar -xOf $archive")
+            val wanted = psQuote(normalizeEntry(entryPath))
+            return when (kind) {
+                "7z" -> ps("7z e -so -y $archive $wanted")
+                "tar.gz" -> ps("tar -xzOf $archive $wanted")
+                else -> ps("tar -xOf $archive $wanted")
+            }
+        }
+        val archive = shellQuote(file.path)
+        if (kind == "gz") return "gzip -dc $archive"
+        val wanted = shellQuote(normalizeEntry(entryPath))
+        return when (kind) {
+            "zip" -> "unzip -p $archive $wanted"
+            "7z" -> "7z e -so -y $archive $wanted"
+            "tar.gz" -> "tar -xzOf $archive $wanted"
+            "tar" -> "tar -xOf $archive $wanted"
+            else -> null
+        }
+    }
+
+    private fun runExecBytes(sess: SshSession, command: String, limit: Int): StreamedBytes {
+        val channel = sess.openChannel("exec") as ExecChannel
+        inflightExec = channel
+        try {
+            channel.setCommand(command)
+            val err = ByteArrayOutputStream()
+            channel.setErrStream(err)
+            channel.connect(15000)
+            val input = channel.inputStream
+            val out = ByteArrayOutputStream()
+            val buffer = ByteArray(16384)
+            val capped = limit.coerceAtLeast(1)
+            while (out.size() < capped) {
+                val read = input.read(buffer, 0, minOf(buffer.size, capped - out.size()))
+                if (read < 0) break
+                out.write(buffer, 0, read)
+            }
+            val hitCap = out.size() >= capped && try {
+                input.read() >= 0
+            } catch (_: Exception) {
+                true
+            }
+            if (hitCap) {
+                try { channel.disconnect() } catch (_: Exception) {}
+                return StreamedBytes(out.toByteArray(), true)
+            }
+            var status = channel.exitStatus
+            var spins = 0
+            while (status == -1 && spins < 40) {
+                Thread.sleep(25)
+                status = channel.exitStatus
+                spins++
+            }
+            val message = stripAnsiCodes(decodeBytes(err.toByteArray(), remotePlatform == RemotePlatform.WINDOWS)).trim()
+            if (status != 0 && status != -1) {
+                if (out.size() == 0 || isMissingText(message)) {
+                    throw RuntimeException(message.ifBlank { "Command exited with status $status" })
+                }
+            } else if (status == -1 && out.size() == 0 && message.isNotBlank()) {
+                throw RuntimeException(message)
+            }
+            return StreamedBytes(out.toByteArray(), false)
+        } finally {
+            if (inflightExec === channel) inflightExec = null
+            try { channel.disconnect() } catch (_: Exception) {}
+        }
+    }
+
+    private fun isMissingText(message: String): Boolean {
+        val lower = message.lowercase()
+        return lower.contains("filename not matched") ||
+            lower.contains("not found in archive") ||
+            lower.contains("cannot find the path") ||
+            lower.contains("no entry") ||
+            lower.contains("missing entry")
+    }
+
+    private fun isMissingEntry(error: Throwable): Boolean = isMissingText(error.message.orEmpty())
+
+    private fun isToolMissing(error: Throwable): Boolean {
+        val message = generateSequence(error) { it.cause }.joinToString(" ") { it.message.orEmpty() }.lowercase()
+        if (isMissingText(message)) return false
+        return message.contains("command not found") ||
+            message.contains("not recognized") ||
+            message.contains("无法将") ||
+            message.contains("不是内部或外部命令") ||
+            (message.contains("not found") && Regex("(unzip|7z|7za|7zr|tar|gzip|sha256sum|shasum)\\b").containsMatchIn(message))
+    }
+
+    private fun parseSevenZListing(output: String): List<ArchiveEntryItem> {
+        val entries = mutableListOf<ArchiveEntryItem>()
+        var path = ""
+        var size = 0L
+        var folder = false
+        var active = false
+        var sized = false
+        fun flush() {
+            if (active && sized) {
+                val normal = normalizeEntry(path)
+                if (normal.isNotEmpty()) {
+                    entries.add(
+                        ArchiveEntryItem(
+                            path = if (folder) "$normal/" else normal,
+                            name = normal.substringAfterLast('/'),
+                            isDirectory = folder,
+                            size = if (folder) 0L else size,
+                        )
+                    )
+                }
+            }
+            path = ""
+            size = 0L
+            folder = false
+            active = false
+            sized = false
+        }
+        for (line in output.lines()) {
+            val trimmed = line.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("---")) {
+                flush()
+                continue
+            }
+            val eq = trimmed.indexOf(" = ")
+            if (eq <= 0) continue
+            val key = trimmed.substring(0, eq)
+            val value = trimmed.substring(eq + 3)
+            when (key) {
+                "Path" -> {
+                    path = value
+                    active = true
+                }
+                "Size" -> {
+                    size = value.toLongOrNull() ?: 0L
+                    sized = true
+                }
+                "Folder" -> {
+                    folder = value == "+"
+                    sized = true
+                }
+            }
+        }
+        flush()
+        return entries
+    }
+
+    private fun unixArchiveScript(
+        kind: String,
+        archivePath: String,
+        entryPath: String,
+        uploadedPath: String,
+        resumeAt: Long,
+        preserveTail: Boolean,
+    ): String {
+        val archive = shellQuote(remoteShellPath(archivePath))
+        val entry = shellQuote(normalizeEntry(entryPath))
+        val uploaded = shellQuote(remoteShellPath(uploadedPath))
+        val resume = resumeAt.coerceAtLeast(0L) + 1L
+        val lines = mutableListOf(
+            "set -eu",
+            "archive=$archive",
+            "entry=$entry",
+            "uploaded=$uploaded",
+            "work=\$(mktemp -d)",
+            "trap 'rm -rf \"\$work\" \"\$uploaded\"' EXIT",
+        )
+        when (kind) {
+            "zip" -> {
+                if (preserveTail) lines += "unzip -p \"\$archive\" \"\$entry\" > \"\$work/old\""
+                lines += unixPlace(preserveTail, resume, "\$work/tree")
+                lines += "(cd \"\$work/tree\" && zip -q \"\$archive\" \"\$entry\")"
+            }
+            "7z" -> {
+                if (preserveTail) lines += "7z e -so -y \"\$archive\" \"\$entry\" > \"\$work/old\""
+                lines += unixPlace(preserveTail, resume, "\$work/tree")
+                lines += "(cd \"\$work/tree\" && 7z u -y \"\$archive\" \"\$entry\")"
+            }
+            "tar", "tar.gz" -> {
+                val readFlags = if (kind == "tar.gz") "-xzf" else "-xf"
+                val writeFlags = if (kind == "tar.gz") "-czf" else "-cf"
+                lines += "mkdir -p \"\$work/src\""
+                lines += "tar $readFlags \"\$archive\" -C \"\$work/src\""
+                lines += "mkdir -p \"\$work/src/\$(dirname -- \"\$entry\")\""
+                if (preserveTail) {
+                    lines += "tail -c +$resume \"\$work/src/\$entry\" > \"\$work/rest\""
+                    lines += "cat \"\$uploaded\" \"\$work/rest\" > \"\$work/src/\$entry.new\""
+                    lines += "mv \"\$work/src/\$entry.new\" \"\$work/src/\$entry\""
+                } else {
+                    lines += "cp \"\$uploaded\" \"\$work/src/\$entry\""
+                }
+                lines += "tar $writeFlags \"\$archive.toolbox-new\" -C \"\$work/src\" ."
+                lines += "mv \"\$archive.toolbox-new\" \"\$archive\""
+            }
+            "gz" -> {
+                if (preserveTail) {
+                    lines += "gzip -dc \"\$archive\" > \"\$work/old\""
+                    lines += "tail -c +$resume \"\$work/old\" > \"\$work/rest\""
+                    lines += "cat \"\$uploaded\" \"\$work/rest\" > \"\$work/merged\""
+                    lines += "gzip -c \"\$work/merged\" > \"\$archive.toolbox-new\""
+                } else {
+                    lines += "gzip -c \"\$uploaded\" > \"\$archive.toolbox-new\""
+                }
+                lines += "mv \"\$archive.toolbox-new\" \"\$archive\""
+            }
+            else -> throw IllegalArgumentException(text(R.string.err_archive_edit))
+        }
+        return lines.joinToString("\n")
+    }
+
+    private fun unixPlace(preserveTail: Boolean, resume: Long, root: String): List<String> {
+        val lines = mutableListOf("mkdir -p \"$root/\$(dirname -- \"\$entry\")\"")
+        if (preserveTail) {
+            lines += "tail -c +$resume \"\$work/old\" > \"\$work/rest\" && cat \"\$uploaded\" \"\$work/rest\" > \"$root/\$entry\""
+        } else {
+            lines += "cp \"\$uploaded\" \"$root/\$entry\""
+        }
+        return lines
+    }
+
+    private fun windowsArchiveScript(
+        kind: String,
+        archivePath: String,
+        entryPath: String,
+        uploadedPath: String,
+        resumeAt: Long,
+        preserveTail: Boolean,
+    ): String {
+        val d = "\$"
+        val archive = psQuote(remoteShellPath(archivePath))
+        val entry = psQuote(normalizeEntry(entryPath))
+        val uploaded = psQuote(remoteShellPath(uploadedPath))
+        val lines = mutableListOf<String>()
+        lines += "${d}ErrorActionPreference = 'Stop'"
+        lines += "${d}archive = $archive"
+        lines += "${d}entry = $entry"
+        lines += "${d}uploaded = $uploaded"
+        lines += "${d}resume = ${resumeAt.coerceAtLeast(0L)}"
+        lines += "${d}work = Join-Path ${d}env:TEMP ('toolbox-' + [guid]::NewGuid().ToString('n'))"
+        lines += "New-Item -ItemType Directory -Force -Path ${d}work | Out-Null"
+        lines += "try {"
+        lines += windowsArchiveBody(kind, preserveTail)
+        lines += "} finally {"
+        lines += "Remove-Item -LiteralPath ${d}uploaded -Force -ErrorAction SilentlyContinue"
+        lines += "Remove-Item -LiteralPath ${d}work -Recurse -Force -ErrorAction SilentlyContinue"
+        lines += "}"
+        return lines.joinToString("\n")
+    }
+
+    private fun windowsSplice(): String {
+        val d = "\$"
+        return """
+            ${d}merged = Join-Path ${d}work 'merged'
+            ${d}writer = [System.IO.File]::Create(${d}merged)
+            try {
+              ${d}prefix = [System.IO.File]::OpenRead(${d}uploaded)
+              try { ${d}prefix.CopyTo(${d}writer) } finally { ${d}prefix.Dispose() }
+              ${d}tail = [System.IO.File]::OpenRead(${d}old)
+              try {
+                if (${d}resume -gt 0) { [void]${d}tail.Seek(${d}resume, [System.IO.SeekOrigin]::Begin) }
+                ${d}tail.CopyTo(${d}writer)
+              } finally { ${d}tail.Dispose() }
+            } finally { ${d}writer.Dispose() }
+        """.trimIndent()
+    }
+
+    private fun windowsArchiveBody(kind: String, preserveTail: Boolean): String {
+        val d = "\$"
+        val splice = if (preserveTail) windowsSplice() else ""
+        return when (kind) {
+            "zip" -> {
+                val prepare = if (preserveTail) """
+                    Add-Type -AssemblyName System.IO.Compression.FileSystem
+                    ${d}read = [System.IO.Compression.ZipFile]::OpenRead(${d}archive)
+                    try {
+                      ${d}item = ${d}null
+                      foreach (${d}one in ${d}read.Entries) {
+                        if (${d}one.FullName.Replace('\','/') -eq ${d}entry) { ${d}item = ${d}one }
+                      }
+                      if (${d}null -eq ${d}item) { throw 'missing entry' }
+                      ${d}old = Join-Path ${d}work 'old'
+                      ${d}out = [System.IO.File]::Create(${d}old)
+                      try {
+                        ${d}stream = ${d}item.Open()
+                        try { ${d}stream.CopyTo(${d}out) } finally { ${d}stream.Dispose() }
+                      } finally { ${d}out.Dispose() }
+                    } finally { ${d}read.Dispose() }
+                    $splice
+                    ${d}payload = ${d}merged
+                """.trimIndent() else "Add-Type -AssemblyName System.IO.Compression.FileSystem\n${d}payload = ${d}uploaded"
+                """
+                    $prepare
+                    ${d}zip = [System.IO.Compression.ZipFile]::Open(${d}archive, [System.IO.Compression.ZipArchiveMode]::Update)
+                    try {
+                      foreach (${d}one in @(${d}zip.Entries)) {
+                        if (${d}one.FullName.Replace('\','/') -eq ${d}entry) { ${d}one.Delete() }
+                      }
+                      [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(${d}zip, ${d}payload, ${d}entry) | Out-Null
+                    } finally { ${d}zip.Dispose() }
+                """.trimIndent()
+            }
+            "7z" -> {
+                val prepare = if (preserveTail) """
+                    ${d}pulled = Join-Path ${d}work 'pulled'
+                    New-Item -ItemType Directory -Force -Path ${d}pulled | Out-Null
+                    & 7z e -y "-o${d}pulled" ${d}archive ${d}entry
+                    ${d}found = Get-ChildItem -LiteralPath ${d}pulled -File -Recurse | Select-Object -First 1
+                    if (${d}null -eq ${d}found) { throw 'missing entry' }
+                    ${d}old = ${d}found.FullName
+                    $splice
+                    ${d}payload = ${d}merged
+                """.trimIndent() else "${d}payload = ${d}uploaded"
+                """
+                    $prepare
+                    ${d}tree = Join-Path ${d}work 'tree'
+                    ${d}dest = Join-Path ${d}tree (${d}entry.Replace('/', [char]92))
+                    ${d}parent = Split-Path -Parent ${d}dest
+                    if (${d}parent) { New-Item -ItemType Directory -Force -Path ${d}parent | Out-Null } else { New-Item -ItemType Directory -Force -Path ${d}tree | Out-Null }
+                    Copy-Item -LiteralPath ${d}payload -Destination ${d}dest -Force
+                    Push-Location ${d}tree
+                    try { & 7z u -y ${d}archive ${d}entry } finally { Pop-Location }
+                """.trimIndent()
+            }
+            "tar", "tar.gz" -> {
+                val readFlags = if (kind == "tar.gz") "-xzf" else "-xf"
+                val writeFlags = if (kind == "tar.gz") "-czf" else "-cf"
+                val replace = if (preserveTail) """
+                    ${d}old = ${d}dest
+                    $splice
+                    Move-Item -LiteralPath ${d}merged -Destination ${d}dest -Force
+                """.trimIndent() else "Copy-Item -LiteralPath ${d}uploaded -Destination ${d}dest -Force"
+                """
+                    ${d}src = Join-Path ${d}work 'src'
+                    New-Item -ItemType Directory -Force -Path ${d}src | Out-Null
+                    tar $readFlags ${d}archive -C ${d}src
+                    ${d}dest = Join-Path ${d}src (${d}entry.Replace('/', [char]92))
+                    ${d}parent = Split-Path -Parent ${d}dest
+                    if (${d}parent) { New-Item -ItemType Directory -Force -Path ${d}parent | Out-Null }
+                    $replace
+                    ${d}packed = ${d}archive + '.toolbox-new'
+                    tar $writeFlags ${d}packed -C ${d}src .
+                    Move-Item -LiteralPath ${d}packed -Destination ${d}archive -Force
+                """.trimIndent()
+            }
+            "gz" -> {
+                val plain = if (preserveTail) """
+                    Add-Type -AssemblyName System.IO.Compression
+                    ${d}old = Join-Path ${d}work 'old'
+                    ${d}inputStream = [System.IO.File]::OpenRead(${d}archive)
+                    ${d}gzip = New-Object System.IO.Compression.GzipStream(${d}inputStream, [System.IO.Compression.CompressionMode]::Decompress)
+                    ${d}out = [System.IO.File]::Create(${d}old)
+                    try { ${d}gzip.CopyTo(${d}out) } finally { ${d}out.Dispose(); ${d}gzip.Dispose() }
+                    $splice
+                    ${d}plain = ${d}merged
+                """.trimIndent() else "${d}plain = ${d}uploaded"
+                """
+                    Add-Type -AssemblyName System.IO.Compression
+                    $plain
+                    ${d}packed = ${d}archive + '.toolbox-new'
+                    ${d}inputStream = [System.IO.File]::OpenRead(${d}plain)
+                    ${d}out = [System.IO.File]::Create(${d}packed)
+                    ${d}gzip = New-Object System.IO.Compression.GzipStream(${d}out, [System.IO.Compression.CompressionMode]::Compress)
+                    try { ${d}inputStream.CopyTo(${d}gzip) } finally { ${d}gzip.Dispose(); ${d}inputStream.Dispose() }
+                    Move-Item -LiteralPath ${d}packed -Destination ${d}archive -Force
+                """.trimIndent()
+            }
+            else -> throw IllegalArgumentException(text(R.string.err_archive_edit))
+        }
+    }
+
+    private fun localDisplayName(uri: Uri): String {
+        var name = ""
+        try {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) name = cursor.getString(0).orEmpty()
+            }
+        } catch (_: Exception) {
+        }
+        if (name.isBlank()) name = uri.lastPathSegment.orEmpty()
+        name = name.substringAfterLast('/').substringAfterLast('\\').trim()
+        if (name.isBlank() || name == "." || name == "..") return "file"
+        return name
+    }
+
+    private fun sha256Hex(digest: MessageDigest): String = digest.digest().joinToString("") { "%02x".format(it) }
+
+    private fun sftpSha256(channel: SftpChannel, path: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        channel.get(path).use { input ->
+            val buffer = ByteArray(131072)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        return sha256Hex(digest)
+    }
+
+    private fun sha256Command(path: String): String {
+        return if (remotePlatform == RemotePlatform.WINDOWS) {
+            ps("(Get-FileHash -Algorithm SHA256 -LiteralPath ${psQuote(remoteShellPath(path))}).Hash")
+        } else {
+            "sha256sum ${shellQuote(path)} || shasum -a 256 ${shellQuote(path)}"
+        }
+    }
+
+    private fun tryRemoteSha256(sess: SshSession, path: String): String? {
+        return try {
+            val output = runExecCapture(sess, sha256Command(path), 180000)
+            Regex("(?i)\\b[0-9a-f]{64}\\b").find(output)?.value?.lowercase()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (isTransportFailure(e)) throw e
+            null
+        }
+    }
+
+    private fun remoteSha256(sess: SshSession, channel: SftpChannel, path: String): String {
+        return tryRemoteSha256(sess, path) ?: sftpSha256(channel, path)
+    }
+
+    private fun deleteDocument(uri: Uri) {
+        try {
+            DocumentsContract.deleteDocument(context.contentResolver, uri)
+        } catch (_: Exception) {
+        }
     }
 
     private fun determineFileType(filename: String, isDirectory: Boolean): FileType {

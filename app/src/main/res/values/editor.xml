@@ -21,4 +21,20 @@
     <string name="err_binary_preview">This file is not text.</string>
     <string name="err_image_preview">Could not preview this image.</string>
     <string name="err_preview_too_large">File is too large to preview.</string>
+    <string name="open_as_text">Open as text</string>
+    <string name="open_as_image">Open as image</string>
+    <string name="transfer_send">Send</string>
+    <string name="transfer_receive">Receive</string>
+    <string name="transfer_sending">Sending files</string>
+    <string name="transfer_receiving">Receiving %1$s</string>
+    <string name="transfer_match">SHA256 matches</string>
+    <string name="transfer_mismatch">SHA256 does not match</string>
+    <string name="transfer_local">Local SHA256</string>
+    <string name="transfer_remote">Remote SHA256</string>
+    <string name="transfer_done">Transfer checked</string>
+    <string name="err_transfer_dir">Choose a file.</string>
+    <string name="err_transfer_hash">Could not verify SHA256.</string>
+    <string name="err_archive_edit">The server could not update this archive.</string>
+    <string name="cd_send">Send files</string>
+    <string name="cd_receive">Receive file</string>
 </resources>

@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -22,6 +23,7 @@ import com.jh270.toolbox.data.RemotePath
 import com.jh270.toolbox.data.RemotePlatform
 import com.jh270.toolbox.data.SshConfig
 import com.jh270.toolbox.data.SshProfile
+import com.jh270.toolbox.data.TransferCheck
 import com.jh270.toolbox.ssh.SshRepository
 import com.jh270.toolbox.ssh.TerminalEmulator
 import com.jh270.toolbox.ssh.TerminalKeepAliveService
@@ -63,6 +65,7 @@ data class SshUiState(
     val saveSuccessMessage: String? = null,
     val saveErrorMessage: String? = null,
     val actionTargetFile: RemoteFile? = null,
+    val unknownOpenFile: RemoteFile? = null,
     val showActionMenu: Boolean = false,
     val showRenameDialog: Boolean = false,
     val showDeleteConfirmDialog: Boolean = false,
@@ -91,6 +94,8 @@ data class SshUiState(
     val checksumResult: ChecksumResult? = null,
     val actionSuccessMessage: String? = null,
     val actionErrorMessage: String? = null,
+    val transferReport: List<TransferCheck> = emptyList(),
+    val transferError: String? = null,
     val searchQuery: String = "",
     val clearClipboardAfterKeyLogin: Boolean = true,
     val hideSystemFiles: Boolean = true,
@@ -617,9 +622,10 @@ class SshViewModel(app: Application) : AndroidViewModel(app) {
                     val newSub = if (currentSub.isEmpty()) file.name else "$currentSub/${file.name}"
                     _uiState.update { it.copy(archiveSubPath = newSub) }
                 }
+            } else if (file.fileType == FileType.UNKNOWN) {
+                _uiState.update { it.copy(unknownOpenFile = file) }
             } else {
-                val fullEntryPath = file.path
-                previewArchiveEntry(fullEntryPath)
+                previewArchiveEntry(file.path)
             }
             return
         }
@@ -632,11 +638,34 @@ class SshViewModel(app: Application) : AndroidViewModel(app) {
         if (file.permissions.startsWith('l')) {
             viewModelScope.launch {
                 val directory = repository.directoryTarget(file.path).getOrNull() == true
-                if (directory) loadDirectory(file.path) else openListedFile(file)
+                if (directory) loadDirectory(file.path) else openOrAsk(file)
             }
             return
         }
-        openListedFile(file)
+        openOrAsk(file)
+    }
+
+    private fun openOrAsk(file: RemoteFile) {
+        if (file.fileType == FileType.UNKNOWN) {
+            _uiState.update { it.copy(unknownOpenFile = file) }
+        } else {
+            openListedFile(file)
+        }
+    }
+
+    fun openUnknownAsText() = openUnknown(FileType.TEXT)
+
+    fun openUnknownAsImage() = openUnknown(FileType.IMAGE)
+
+    fun closeUnknownOpen() {
+        _uiState.update { it.copy(unknownOpenFile = null) }
+    }
+
+    private fun openUnknown(kind: FileType) {
+        val file = _uiState.value.unknownOpenFile ?: return
+        val archive = _uiState.value.isInArchiveMode
+        _uiState.update { it.copy(unknownOpenFile = null) }
+        if (archive) previewArchiveEntry(file.path, kind) else openListedFile(file.copy(fileType = kind))
     }
 
     private fun openListedFile(file: RemoteFile) {
@@ -712,11 +741,11 @@ class SshViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun previewArchiveEntry(entryPath: String) {
+    fun previewArchiveEntry(entryPath: String, openAs: FileType? = null) {
         val targetArchive = uiState.value.archiveFile ?: return
         viewModelScope.launch {
             _uiState.update { it.copy(isPreviewLoading = true, previewError = null, selectedFilePreview = null) }
-            val result = repository.previewArchiveEntry(targetArchive, entryPath)
+            val result = repository.previewArchiveEntry(targetArchive, entryPath, openAs)
             result.onSuccess { preview ->
                 _uiState.update {
                     it.copy(
@@ -824,7 +853,13 @@ class SshViewModel(app: Application) : AndroidViewModel(app) {
             val charsetName = preview?.charsetName ?: "UTF-8"
             val resumeAt = preview?.resumeAt ?: 0L
             val preserveTail = resumeAt > 0L || preview?.truncated == true
-            val result = repository.saveFileContent(path, newContent, charsetName, resumeAt, preserveTail)
+            val state = _uiState.value
+            val archive = state.archiveFile
+            val result = if (state.isInArchiveMode && archive != null) {
+                repository.saveArchiveEntry(archive, path, newContent, charsetName, resumeAt, preserveTail)
+            } else {
+                repository.saveFileContent(path, newContent, charsetName, resumeAt, preserveTail)
+            }
             result.onSuccess { nextResume ->
                 _uiState.update {
                     val updatedPreview = it.selectedFilePreview?.copy(
@@ -1189,6 +1224,75 @@ class SshViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun sendLocalFiles(uris: List<Uri>) {
+        if (uris.isEmpty() || _uiState.value.isInArchiveMode) return
+        val directory = _uiState.value.currentPath
+        backgroundJob?.cancel()
+        _uiState.update {
+            it.copy(
+                backgroundTask = text(R.string.transfer_sending),
+                transferReport = emptyList(),
+                transferError = null,
+                actionErrorMessage = null,
+                actionSuccessMessage = null,
+            )
+        }
+        backgroundJob = viewModelScope.launch {
+            try {
+                val result = repository.sendLocalFiles(uris, directory)
+                if (!isActive) return@launch
+                result.onSuccess { checks ->
+                    _uiState.update { it.copy(backgroundTask = null, transferReport = checks) }
+                    refreshDirectory()
+                }.onFailure { error ->
+                    if (error is CancellationException) return@onFailure
+                    failRemote(error, text(R.string.transfer_sending)) {
+                        it.copy(backgroundTask = null, transferError = error.message ?: text(R.string.err_transfer_hash))
+                    }
+                }
+            } catch (_: CancellationException) {
+                _uiState.update { it.copy(backgroundTask = null) }
+            }
+        }
+    }
+
+    fun receiveRemoteFile(file: RemoteFile, destination: Uri) {
+        if (file.isDirectory) {
+            _uiState.update { it.copy(transferError = text(R.string.err_transfer_dir)) }
+            return
+        }
+        backgroundJob?.cancel()
+        _uiState.update {
+            it.copy(
+                backgroundTask = text(R.string.transfer_receiving, file.name),
+                transferReport = emptyList(),
+                transferError = null,
+                actionErrorMessage = null,
+                actionSuccessMessage = null,
+            )
+        }
+        backgroundJob = viewModelScope.launch {
+            try {
+                val result = repository.receiveLocalFile(file, destination)
+                if (!isActive) return@launch
+                result.onSuccess { check ->
+                    _uiState.update { it.copy(backgroundTask = null, transferReport = listOf(check)) }
+                }.onFailure { error ->
+                    if (error is CancellationException) return@onFailure
+                    failRemote(error, text(R.string.transfer_receiving, file.name)) {
+                        it.copy(backgroundTask = null, transferError = error.message ?: text(R.string.err_transfer_hash))
+                    }
+                }
+            } catch (_: CancellationException) {
+                _uiState.update { it.copy(backgroundTask = null) }
+            }
+        }
+    }
+
+    fun closeTransferReport() {
+        _uiState.update { it.copy(transferReport = emptyList(), transferError = null) }
+    }
+
     fun executeCompress(format: String) {
         val target = uiState.value.actionTargetFile ?: return
         startBackgroundTask(text(R.string.msg_compressing, target.name), text(R.string.msg_compressed)) {
@@ -1313,6 +1417,8 @@ class SshViewModel(app: Application) : AndroidViewModel(app) {
                 archiveEntries = emptyList(),
                 archiveError = null,
                 backgroundTask = null,
+                transferReport = emptyList(),
+                transferError = null,
                 showActionMenu = false,
                 showRenameDialog = false,
                 showDeleteConfirmDialog = false,

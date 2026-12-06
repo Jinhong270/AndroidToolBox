@@ -2,7 +2,11 @@ package com.jh270.toolbox.ui
 
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -12,6 +16,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -39,6 +44,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SearchOff
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.Button
 import androidx.compose.material3.AlertDialog
@@ -77,6 +83,7 @@ import com.jh270.toolbox.data.FileVisibility
 import com.jh270.toolbox.data.RemoteFile
 import com.jh270.toolbox.data.RemotePath
 import com.jh270.toolbox.data.RemotePlatform
+import com.jh270.toolbox.data.TransferCheck
 
 @Composable
 fun RemoteFileManagerScreen(
@@ -88,6 +95,15 @@ fun RemoteFileManagerScreen(
     val listState = rememberLazyListState()
     val dismissKeyboard = rememberKeyboardDismisser()
     var showVisibilitySettings by remember { mutableStateOf(false) }
+    var receiveTarget by remember { mutableStateOf<RemoteFile?>(null) }
+    val sendFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) viewModel.sendLocalFiles(uris)
+    }
+    val receiveFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        val file = receiveTarget
+        receiveTarget = null
+        if (uri != null && file != null) viewModel.receiveRemoteFile(file, uri)
+    }
 
     BackHandler(enabled = uiState.isInArchiveMode || !RemotePath.isRoot(uiState.currentPath)) {
         viewModel.navigateUp()
@@ -105,13 +121,18 @@ fun RemoteFileManagerScreen(
     }
 
     ToolBoxScaffold(
-        title = stringResource(R.string.files_title),
+        title = "",
         subtitle = when (uiState.remotePlatform) {
             RemotePlatform.WINDOWS -> stringResource(R.string.platform_windows)
             RemotePlatform.UNIX -> stringResource(R.string.platform_unix)
             RemotePlatform.UNKNOWN -> stringResource(R.string.platform_unknown)
         },
         actions = {
+            if (!uiState.isInArchiveMode) {
+                IconButton(onClick = { sendFiles.launch(arrayOf("*/*")) }) {
+                    Icon(Icons.Default.Upload, contentDescription = stringResource(R.string.cd_send))
+                }
+            }
             IconButton(onClick = { showVisibilitySettings = true }) {
                 Icon(Icons.Default.Tune, contentDescription = stringResource(R.string.file_visibility_settings))
             }
@@ -435,11 +456,20 @@ fun RemoteFileManagerScreen(
             isSaving = uiState.isSavingFile,
             saveSuccessMessage = uiState.saveSuccessMessage,
             saveErrorMessage = uiState.saveErrorMessage,
-            allowSave = !uiState.isInArchiveMode,
+            allowSave = true,
             onSaveContent = { path, content ->
                 viewModel.saveFileContent(path, content)
             },
             onDismiss = { viewModel.closePreview() }
+        )
+    }
+
+    uiState.unknownOpenFile?.let { file ->
+        UnknownOpenDialog(
+            file = file,
+            onText = { viewModel.openUnknownAsText() },
+            onImage = { viewModel.openUnknownAsImage() },
+            onDismiss = { viewModel.closeUnknownOpen() },
         )
     }
 
@@ -460,6 +490,14 @@ fun RemoteFileManagerScreen(
             onCompress = { viewModel.openCompressDialog() },
             onDecompress = { viewModel.executeDecompress() },
             onDelete = { viewModel.openDeleteConfirmDialog() },
+            onReceive = {
+                val file = uiState.actionTargetFile
+                viewModel.closeActionMenu()
+                if (!file.isDirectory) {
+                    receiveTarget = file
+                    receiveFile.launch(file.name)
+                }
+            },
             onDismiss = { viewModel.closeActionMenu() }
         )
     }
@@ -496,6 +534,14 @@ fun RemoteFileManagerScreen(
         )
     }
 
+    if (uiState.transferReport.isNotEmpty() || uiState.transferError != null) {
+        TransferReportDialog(
+            checks = uiState.transferReport,
+            error = uiState.transferError,
+            onDismiss = { viewModel.closeTransferReport() },
+        )
+    }
+
     if (uiState.showDeleteConfirmDialog && uiState.actionTargetFile != null) {
         DeleteConfirmDialog(
             targetFile = uiState.actionTargetFile,
@@ -505,6 +551,52 @@ fun RemoteFileManagerScreen(
             onDismiss = { viewModel.closeDeleteConfirmDialog() }
         )
     }
+}
+
+@Composable
+private fun TransferReportDialog(
+    checks: List<TransferCheck>,
+    error: String?,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.transfer_done), fontWeight = FontWeight.Bold) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                if (error != null) {
+                    Text(error, color = MaterialTheme.colorScheme.error)
+                }
+                checks.forEach { check ->
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(check.fileName, fontWeight = FontWeight.Bold)
+                        Text(
+                            stringResource(if (check.sent) R.string.transfer_send else R.string.transfer_receive),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            stringResource(if (check.matched) R.string.transfer_match else R.string.transfer_mismatch),
+                            color = if (check.matched) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                        )
+                        Text(stringResource(R.string.transfer_local), style = MaterialTheme.typography.labelSmall)
+                        Text(check.localSha256, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                        Text(stringResource(R.string.transfer_remote), style = MaterialTheme.typography.labelSmall)
+                        Text(check.remoteSha256, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_close)) }
+        },
+    )
 }
 
 @Composable

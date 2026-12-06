@@ -83,18 +83,32 @@ private class LineGutter(context: android.content.Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         val edit = editor ?: return
         val layout = edit.layout ?: return
+        val text = edit.text ?: return
         if (layout.lineCount <= 0) return
         val paint = edit.paint
         val previous = paint.color
         val scroll = edit.scrollY
-        val cursorLine = layout.getLineForOffset(edit.selectionStart.coerceAtLeast(0))
-        val first = layout.getLineForVertical(scroll).coerceAtLeast(0)
-        val last = layout.getLineForVertical(scroll + height).coerceAtMost(layout.lineCount - 1)
-        for (line in first..last) {
-            paint.color = if (line == cursorLine) active else idle
-            val label = (line + 1).toString()
+        val top = edit.extendedPaddingTop
+        val visible = (edit.height - top - edit.extendedPaddingBottom).coerceAtLeast(0)
+        val first = layout.getLineForVertical(scroll).coerceIn(0, layout.lineCount - 1)
+        val last = layout.getLineForVertical(scroll + visible).coerceIn(first, layout.lineCount - 1)
+        val firstStart = layout.getLineStart(first)
+        var logical = 1
+        for (index in 0 until firstStart) if (text[index] == '\n') logical++
+        val firstFresh = firstStart == 0 || text[firstStart - 1] == '\n'
+        if (!firstFresh) logical++
+        var cursorLine = 1
+        val cursor = edit.selectionStart.coerceIn(0, text.length)
+        for (index in 0 until cursor) if (text[index] == '\n') cursorLine++
+        for (visual in first..last) {
+            val start = layout.getLineStart(visual)
+            val fresh = start == 0 || text[start - 1] == '\n'
+            if (!fresh) continue
+            paint.color = if (logical == cursorLine) active else idle
+            val label = logical.toString()
             val x = width - paint.measureText(label) - dp(6)
-            canvas.drawText(label, x, (layout.getLineBaseline(line) - scroll).toFloat(), paint)
+            canvas.drawText(label, x, (top + layout.getLineBaseline(visual) - scroll).toFloat(), paint)
+            logical++
         }
         paint.color = previous
     }
@@ -168,8 +182,10 @@ private class EditorHost(context: android.content.Context) : LinearLayout(contex
         val text = editor.text ?: return
         val layout = editor.layout ?: return
         if (layout.lineCount <= 0 || text.isEmpty()) return
+        val top = editor.extendedPaddingTop
+        val visible = (editor.height - top - editor.extendedPaddingBottom).coerceAtLeast(0)
         val first = layout.getLineForVertical(editor.scrollY).coerceIn(0, layout.lineCount - 1)
-        val last = layout.getLineForVertical(editor.scrollY + editor.height).coerceIn(first, layout.lineCount - 1)
+        val last = layout.getLineForVertical(editor.scrollY + visible).coerceIn(first, layout.lineCount - 1)
         val start = layout.getLineStart(first)
         val end = layout.getLineEnd(last).coerceAtMost(text.length)
         if (start >= end) return
@@ -296,9 +312,9 @@ internal fun CodeEditor(
                     val end = value.selection.end.coerceIn(0, shown.length)
                     if (edit.selectionStart != start || edit.selectionEnd != end) {
                         edit.setSelection(start, end)
-                        host.gutter.invalidate()
                     }
                 }
+                host.gutter.invalidate()
             } finally {
                 edit.suppress = false
             }

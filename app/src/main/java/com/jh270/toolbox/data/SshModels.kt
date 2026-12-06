@@ -70,6 +70,14 @@ data class ChecksumResult(
     val sha256: String,
 )
 
+data class TransferCheck(
+    val fileName: String,
+    val sent: Boolean,
+    val localSha256: String,
+    val remoteSha256: String,
+    val matched: Boolean,
+)
+
 data class FilePreview(
     val name: String,
     val path: String,
